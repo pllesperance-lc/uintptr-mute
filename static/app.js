@@ -2284,20 +2284,43 @@ function mountTerm(slot, sid) {
   const inPage = !!slot.closest('.page');
   activeTerm = sid;
   if (!slot._ro) {
-    slot._ro = new ResizeObserver(() => { const x = terms.get(slot.dataset.sid); x?.term && x.pane.isConnected && fitTerm(x); });
+    // Once it stops changing: at each size on the way, Claude would print its screen again.
+    let wait;
+    const fit = () => { const x = terms.get(slot.dataset.sid); if (x?.term && x.pane.isConnected) fitTerm(x); };
+    slot._ro = new ResizeObserver(() => { clearTimeout(wait); wait = setTimeout(fit, 100); });
     slot._ro.observe(slot);
   }
   requestAnimationFrame(() => {
-    fitTerm(t);
+    fitTerm(t, fresh && !document.hidden);
     if ((fresh || !inPage) && !document.activeElement?.closest('input, textarea, select, dialog, .tellbar, #settings')) {
       if (inPage) t.term.textarea?.focus({ preventScroll: true }); else t.term.focus();
     }
   });
 }
 
-function fitTerm(t) {
-  try { t.fit.fit(); } catch { return; }
-  sendResize(t, t.term.cols, t.term.rows);
+// A session has one terminal, so one size, for every page that shows it: the page someone is at sets
+// it (`take`: it opens, or is clicked, typed in, scrolled, come back to). Every page's xterm has the
+// size the server says, which comes in its place in the output, so what a program draws is read at
+// the width it was drawn for. Until 2026-12-27 each page sent its own at every update: with a laptop
+// and a phone on the same session, Claude drew it all again, at one width and then the other.
+function fitTerm(t, take = false) {
+  let d;
+  try { d = t.fit.proposeDimensions(); } catch { return; }
+  if (!d || isNaN(d.cols) || isNaN(d.rows)) return;
+  const cols = Math.max(20, Math.min(d.cols, 500)), rows = Math.max(5, Math.min(d.rows, 200));  // the server's bounds
+  const same = cols === t.cols && rows === t.rows;
+  Object.assign(t, { cols, rows });
+  if (t.sized === false) t.term.resize(cols, rows);  // a mute from before: it doesn't say
+  if (take) t.mine = true;
+  if (take || (t.mine && !same)) sendResize(t, cols, rows);
+}
+
+for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'focus', 'visibilitychange']) {
+  addEventListener(type, e => {
+    if (type === 'focus' && e.target !== window || type === 'pointermove' && !e.movementX && !e.movementY) return;  // the page's own doing
+    const t = terms.get(activeTerm);
+    if (t?.term && !t.mine && t.pane.isConnected && !document.hidden) fitTerm(t, true);
+  }, { capture: true, passive: true });
 }
 
 function openTerm(t) {
@@ -2328,7 +2351,6 @@ function openTerm(t) {
   });
   t.term.onData(d => { if (!(t.replaying && TERM_REPLY.test(d))) sendBytes(t, new TextEncoder().encode(d)); });
   t.term.onBinary(d => sendBytes(t, Uint8Array.from(d, c => c.charCodeAt(0))));
-  t.term.onResize(({ cols, rows }) => sendResize(t, cols, rows));
   // Copy on select, as in webterm (the settings can turn it off): on mouseup, while the browser still counts the click.
   t.pane.addEventListener('mousedown', e => {
     if (e.button !== 0 || !pref('copySelect', true) || e.target.closest('.tfind')) return;
@@ -2344,25 +2366,36 @@ function openTerm(t) {
 const TERM_REPLY = /^(?:\x1b\[[?>=]?[\d;]*[cRnt]|\x1b\[\?[\d;]*\$y|\x1b\[\?[\d;]*u|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[\s\S]*?\x1b\\)+$/;
 
 function connectTerm(t) {
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/term/${t.sid}`);
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/term/${t.sid}?sizes=1`);
   ws.binaryType = 'arraybuffer';
   t.ws = ws;
+  // The recent output is replayed first (ws_term's join): in parts, each after its size, then
+  // "live". xterm.js answers the questions in it (Claude Code asks several as it starts) as if they
+  // were new, typing the answers into whatever runs now: `^[[?1;2c^[]11;rgb:0000/…` showed in
+  // terminals at every open, reload and restart of mute (2026-12-18). Those are dropped until
+  // it has read the replay; what comes after is answered.
+  const live = () => { if (t.replaying === ws) t.replaying = null; };
   ws.onopen = () => {
     t.retry = 0;
-    t.term.reset();  // the server replays the recent output first
-    if (t.pane.isConnected) fitTerm(t);
-  };
-  let replay = true;  // the first message is the recent output, replayed (ws_term's join)
-  ws.onmessage = e => {
-    const data = new Uint8Array(e.data);
-    if (!replay) { t.term.write(data); return; }
-    // xterm.js answers the questions in it (Claude Code asks several as it starts) as if they
-    // were new, typing the answers into whatever runs now: `^[[?1;2c^[]11;rgb:0000/…` showed in
-    // terminals at every open, reload and restart of mute (2026-12-18). Those are dropped until
-    // it has read the replay; what comes after is answered.
-    replay = false;
+    t.term.reset();
+    t.sized = null;
     t.replaying = ws;
-    t.term.write(data, () => { if (t.replaying === ws) t.replaying = null; });
+    if (t.pane.isConnected) fitTerm(t, t.mine !== false && !document.hidden);
+  };
+  ws.onmessage = e => {
+    if (typeof e.data !== 'string') {
+      const first = t.sized === null;  // no size before it: a mute from before, all of it in one message
+      if (first) { t.sized = false; if (t.pane.isConnected) fitTerm(t); }
+      t.term.write(new Uint8Array(e.data), first ? live : undefined);
+      return;
+    }
+    const m = JSON.parse(e.data);
+    t.sized = true;
+    if (m.type === 'live') t.term.write('', live);
+    else if (m.type === 'size') {
+      if ('mine' in m) t.mine = m.mine;
+      t.term.write('', () => t.term?.resize(m.cols, m.rows));  // once it has read what came before
+    }
   };
   ws.onclose = e => {
     if (t.ws !== ws || !terms.has(t.sid)) return;
@@ -2387,7 +2420,6 @@ function sendBytes(t, bytes) {
 }
 
 function sendResize(t, cols, rows) {
-  // One pty per session: whoever looks at it last sets its size.
   if (t.ws?.readyState === WebSocket.OPEN) t.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
 }
 

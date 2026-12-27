@@ -157,6 +157,8 @@ A terminal keeps plain keys (and `Ctrl K`) for itself; there, `Alt ⇧ I` opens 
 - **Find** (`Ctrl ⇧ F`, `⌘ F` on a Mac) searches the terminal and its scrollback, from the bottom up. Enter goes to the match before, Shift+Enter to the one after, Escape closes it.
 - **Screenshots**: paste one (`⌘ V` on a Mac, `Ctrl V` elsewhere) or drop a file on the terminal. mute saves it on the computer the session runs on and types its path; Claude Code shows it as `[Image #1]`. Nothing is sent until you press Enter. In a plain shell, `Ctrl V` keeps its usual meaning: use the browser's own paste, or drop the file. Any file up to 25 MB works, on other computers too.
 
+- **Its size** is the same on every screen that shows it: that of the one you are using. Open a session on your phone, or tap its terminal, and it takes the phone's width; move the mouse over it on the laptop, or type there, and it is the laptop's again. What Claude wrote for a wide screen stays whole and in order when you scroll up on a phone, but its lines break in the middle of words there, and a wide table comes out in pieces. The last screenful is always laid out for the screen you are on.
+
 In the line that tells an agent what to do next, paste, drop, or use the paperclip (on a phone, it offers the camera and your photos). The picture waits there, with a × to remove it, and goes with your message. These files are kept two weeks, in `state/files/`.
 
 ## Projects

@@ -150,6 +150,18 @@ out = asyncio.run(terminal())
 check("its terminal, through the controller", b"through-the-2-tunnels" in out, out[-200:])
 check("a resize reaches it", b"30 100" in out, out[-200:])
 
+
+async def sizes():
+    async with aiohttp.ClientSession() as http, http.ws_connect(f"{U.replace('http', 'ws')}/ws/term/{sid}?sizes=1") as ws:
+        got = []
+        while (m := await ws.receive(timeout=10)).type in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT):
+            got.append(json.loads(m.data) if m.type == aiohttp.WSMsgType.TEXT else {"type": "output"})
+            if got[-1]["type"] == "live":
+                return got
+
+out = asyncio.run(sizes())
+check("its replay says the sizes it was written at", out and out[0]["type"] == "size" and {"type": "size", "cols": 100, "rows": 30} in out, out)
+
 # Hooks: curl to the socket file, then mute's own Python with no curl to be found. (No real
 # Claude runs there, so the session soon goes back to a shell: its last prompt stays.)
 typed(sid, """printf '{"hook_event_name":"UserPromptSubmit","prompt":"far work","session_id":"c1"}' | mute-hook""")

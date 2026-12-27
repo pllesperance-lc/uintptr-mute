@@ -73,7 +73,9 @@ try:
         before = cols()
         check("13 to begin with", opt(page, "fontSize") == 13 and page.locator('#settings input[data-k="fontSize"]').input_value() == "13")
         step(page, "fontSize", 1, 4)
-        check("+ makes the open terminal's text larger, at once", opt(page, "fontSize") == 17 and cols() < before, (opt(page, "fontSize"), before, cols()))
+        check("+ makes the open terminal's text larger, at once", opt(page, "fontSize") == 17, opt(page, "fontSize"))
+        page.wait_for_timeout(300)  # its size is the server's to give
+        check("…on fewer columns", cols() < before, (before, cols()))
         call("POST", f"/api/sessions/{sid}/send", {"text": "echo cols=$(tput cols)."})
         page.wait_for_timeout(900)
         check("its program knows its new width", f"cols={cols()}." in screen(sid), screen(sid)[-200:])

@@ -335,16 +335,23 @@ class Term:
     replayed the recent screen, and stays attached with no viewers so nothing is lost.
     It also keeps a server-side copy of the screen (pyte), fed lazily, which is what
     previews and the check before answering a prompt read.
+
+    The tail is kept with the sizes it was written at (`sizes`: where each starts, its columns
+    and rows): what was drawn for a laptop's width, replayed at a phone's, came out in scraps of
+    a letter a line (2026-12-27). A page that asks for them (`?sizes=1`) follows them, and hears
+    of each new size in its place in the output.
     """
 
     HISTORY = 512 * 1024
     PENDING_MAX = 256 * 1024
 
-    def __init__(self, session: "Session", size: tuple[int, int], replay: bytes = b"") -> None:
+    def __init__(self, session: "Session", size: tuple[int, int], replay: bytes = b"", sizes: list[list[int]] | None = None) -> None:
         self.s = session
-        self.history = bytearray(replay[-self.HISTORY:])  # what it showed before mute restarted
-        self.viewers: dict[web.WebSocketResponse, asyncio.Queue[bytes | None]] = {}
+        self.history = bytearray(replay)  # what it showed before mute restarted
+        self.sizes = sizes or [[0, *size]]
+        self.viewers: dict[web.WebSocketResponse, asyncio.Queue[bytes | dict[str, Any] | None]] = {}
         self.size = size
+        self._sized()
         self.screen = pyte.Screen(*size)
         self.stream = pyte.ByteStream(self.screen)
         self.pending = bytearray()
@@ -375,8 +382,11 @@ class Term:
         self._signals(data)
         self.history += data
         if len(self.history) > self.HISTORY:
-            cut = self.history.find(b"\n", len(self.history) - self.HISTORY)
-            del self.history[: cut + 1 if cut >= 0 else len(self.history) - self.HISTORY]
+            cut = self.history.find(b"\n", len(self.history) - self.HISTORY) + 1 or len(self.history) - self.HISTORY
+            del self.history[:cut]
+            self.sizes = [[max(0, at - cut), cols, rows] for at, cols, rows in self.sizes]
+            while len(self.sizes) > 1 and not self.sizes[1][0]:
+                del self.sizes[0]
         self.pending += data
         if len(self.pending) > self.PENDING_MAX:
             # Too much unread output to be worth replaying through the emulator: start
@@ -444,9 +454,18 @@ class Term:
         except OSError:
             pass
 
-    def join(self, ws: web.WebSocketResponse) -> "asyncio.Queue[bytes | None]":
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        queue.put_nowait(bytes(self.history))
+    def join(self, ws: web.WebSocketResponse, sized: bool = False) -> "asyncio.Queue[bytes | dict[str, Any] | None]":
+        """What a page is sent: the recent output, then what comes. `sized`, the recent output is in
+        parts, each after its size, and "live" says where it ends."""
+        queue: asyncio.Queue[bytes | dict[str, Any] | None] = asyncio.Queue()
+        if sized:
+            for (at, cols, rows), end in zip(self.sizes, [at for at, *_ in self.sizes[1:]] + [len(self.history)]):
+                queue.put_nowait({"type": "size", "cols": cols, "rows": rows})
+                if end > at:
+                    queue.put_nowait(bytes(self.history[at:end]))
+            queue.put_nowait({"type": "live"})
+        else:
+            queue.put_nowait(bytes(self.history))
         self.viewers[ws] = queue
         return queue
 
@@ -493,13 +512,27 @@ class Term:
         loop.call_later(0.5, step, rows - 1)
         loop.call_later(1.0, step, rows)
 
-    def resize(self, cols: int, rows: int) -> None:
+    def _sized(self) -> None:
+        """What is written from here on is at `size`."""
+        if self.sizes[-1][1:] == [*self.size]:
+            return
+        if self.sizes[-1][0] == len(self.history):  # nothing was written at the last one
+            self.sizes.pop()
+        if not self.sizes or self.sizes[-1][1:] != [*self.size]:
+            self.sizes.append([len(self.history), *self.size])
+
+    def resize(self, cols: int, rows: int, by: web.WebSocketResponse | None = None) -> None:
+        """The size a page (`by`) asks for. The others hear of it, and that it is no longer theirs."""
         cols, rows = max(20, min(cols, 500)), max(5, min(rows, 200))
         if (cols, rows) != self.size and self.s.term is self:
             self.size = (cols, rows)
+            self._sized()
             set_winsize(self.master, cols, rows)
             self.lines()
             self.screen.resize(rows, cols)
+            self.screen.ensure_vbounds()  # pyte leaves the cursor where it was, under a shorter screen
+            for ws, queue in self.viewers.items():
+                queue.put_nowait({"type": "size", "cols": cols, "rows": rows, "mine": ws is by})
 
     async def shutdown(self) -> None:
         for ws in list(self.viewers):
@@ -746,8 +779,8 @@ class Session:
         Bus.changed()
         return s
 
-    def attach(self, replay: bytes = b"", redraw: bool = False) -> None:
-        self.term = Term(self, self.size, replay)
+    def attach(self, replay: bytes = b"", sizes: list[list[int]] | None = None, redraw: bool = False) -> None:
+        self.term = Term(self, self.size, replay, sizes)
         if redraw:
             self.term.redraw()
 
@@ -4374,7 +4407,7 @@ async def ws_term_remote(request: web.Request, host: str, sid: str) -> web.WebSo
     if not r or r.state != "online" or not r.http:
         raise web.HTTPServiceUnavailable(text=f"{host} is not connected")
     try:
-        up = await r.http.ws_connect(f"http://localhost/ws/term/{sid}", heartbeat=30, max_msg_size=64 << 20)
+        up = await r.http.ws_connect(f"http://localhost/ws/term/{sid}", params={"sizes": request.query.get("sizes", "")}, heartbeat=30, max_msg_size=64 << 20)
     except aiohttp.WSServerHandshakeError as e:
         raise web.HTTPGone() if e.status == 410 else web.HTTPNotFound(text="No such session") if e.status == 404 \
             else web.HTTPBadGateway(text=f"{host}: {e.status}") from None
@@ -5277,14 +5310,17 @@ async def ws_term(request: web.Request) -> web.WebSocketResponse:
         raise web.HTTPGone()
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
-    term = s.term
-    queue = term.join(ws)
+    term, sized = s.term, request.query.get("sizes") == "1"
+    queue = term.join(ws, sized)
     t0, who = time.monotonic(), client(request)
     log.info("session %s (%s): terminal opened from %s, %s", s.id, s.label(), who, browser(request))
 
     async def pump_output() -> None:
         while (data := await queue.get()) is not None:
-            await ws.send_bytes(data)
+            if isinstance(data, bytes):
+                await ws.send_bytes(data)
+            elif sized:
+                await ws.send_str(json.dumps(data))
         await ws.close(code=4000, message=b"session ended")
 
     pump = asyncio.create_task(pump_output())
@@ -5296,7 +5332,7 @@ async def ws_term(request: web.Request) -> web.WebSocketResponse:
             elif msg.type == WSMsgType.TEXT:
                 ctl = json.loads(msg.data)
                 if ctl.get("type") == "resize":
-                    term.resize(int(ctl["cols"]), int(ctl["rows"]))
+                    term.resize(int(ctl["cols"]), int(ctl["rows"]), ws)
     finally:
         pump.cancel()
         term.leave(ws)
@@ -5475,7 +5511,7 @@ async def on_startup(app: web.Application) -> None:
         Session.all[sid] = s
         # Its screen as mute left it, then the program drawn again, so a terminal opened now
         # isn't blank until something is typed.
-        s.attach(take_replay(sid), redraw=True)
+        s.attach(*take_replay(sid, s.size), redraw=True)
     for f in replay_dir().glob("*.bin"):  # sessions gone meanwhile
         f.unlink(missing_ok=True)
     # The ones that died meanwhile (the computer restarted, most often) are brought back below.
@@ -5533,35 +5569,58 @@ async def on_shutdown(app: web.Application) -> None:
         await ws.close(code=1001, message=b"server restarting")
     for s in list(Session.all.values()):
         if s.term:
-            save_replay(s.id, bytes(s.term.history))
+            save_replay(s.id, bytes(s.term.history), s.term.sizes)
             await s.term.shutdown()
 
 
 def replay_dir() -> Path:
-    """Each terminal's recent output, kept while mute restarts (the sessions go on under dtach)."""
+    """Each terminal's recent output, kept while mute restarts (the sessions go on under dtach): a
+    line with the sizes it was written at (`Term.sizes`), then the output as it was."""
     return STATE / "replay"
 
 
-def save_replay(sid: str, data: bytes) -> None:
+def save_replay(sid: str, data: bytes, sizes: list[list[int]]) -> None:
     if not data:
         return
     try:
         replay_dir().mkdir(mode=0o700, exist_ok=True)
         fd = os.open(replay_dir() / f"{sid}.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(data)
+            f.write(json.dumps({"sizes": sizes}).encode() + b"\n" + data)
     except OSError as e:
         log.warning("session %s: its screen could not be kept for the restart: %s", sid, e)
 
 
-def take_replay(sid: str) -> bytes:
+# After a new size, Claude Code (2.1.358) goes home and erases each row of the screen, then draws it
+# again, with a rule as wide as it is over its box and under it.
+CLAUDE_REDRAW = re.compile(rb"\x1b\[H\x1b\[2K(?:\x1b\[1B\x1b\[2K)+")
+CLAUDE_RULE = re.compile(rb"\x1b\[38;[\d;]+m((?:\xe2\x94\x80){20,})\x1b\[39m\r")
+
+
+def guess_sizes(data: bytes, size: tuple[int, int]) -> list[list[int]]:
+    """The sizes a terminal's output was written at, read off what Claude drew: for what was kept by
+    a mute from before 2026-12-27, which didn't say. (To remove once none is left to update.)"""
+    starts = [(0, size[1]), *((m.start(), m.group().count(b"\x1b[2K")) for m in CLAUDE_REDRAW.finditer(data))]
+    sizes: list[list[int]] = []
+    for (at, rows), end in zip(starts, [at for at, _ in starts[1:]] + [len(data)]):
+        rule = CLAUDE_RULE.search(data, at, end)
+        cols = len(rule.group(1)) // 3 if rule else sizes[-1][1] if sizes else size[0]
+        if not sizes or sizes[-1][1:] != [cols, rows]:
+            sizes.append([at, cols, rows])
+    return sizes
+
+
+def take_replay(sid: str, size: tuple[int, int]) -> tuple[bytes, list[list[int]] | None]:
     path = replay_dir() / f"{sid}.bin"
     try:
         data = path.read_bytes()
     except OSError:
-        return b""
+        return b"", None
     path.unlink(missing_ok=True)
-    return data
+    if not data.startswith(b'{"sizes": '):
+        return data, guess_sizes(data, size)
+    head, _, data = data.partition(b"\n")
+    return data, json.loads(head)["sizes"]
 
 
 def parse_args() -> argparse.Namespace:

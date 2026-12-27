@@ -9,6 +9,8 @@ restarts it while its sessions go on under dtach:
   made to draw again: before, dtach's redraw was a SIGWINCH at the same size, and a terminal
   opened after a restart stayed blank until something was typed;
 - the size it ends with is the one it had;
+- what was written at another width is still replayed at that width (`?sizes=1`, as the page asks),
+  also when a mute from before kept it, without its sizes: they are read off what Claude drew;
 - with `claude`, a real Claude Code (nothing is sent to it) is drawn again too.
 """
 import asyncio
@@ -47,6 +49,19 @@ def winch(*_):
         last = size()
         draw()
 signal.signal(signal.SIGWINCH, winch)
+draw()
+while True:
+    time.sleep(1)
+'''
+
+# Draws as Claude Code does after a new size: every row erased, then a box between two rules.
+BOX = r'''
+import os, signal, time
+def draw(*_):
+    cols, rows = os.get_terminal_size()
+    rule = "\x1b[38;2;136;136;136m" + "\u2500" * cols + "\x1b[39m\r\r\n"
+    os.write(1, ("\x1b[2D\x1b[3B\x1b[H" + "\x1b[1B".join(["\x1b[2K"] * rows) + f"\x1b[HBOX {cols}x{rows}\r\r\n{rule}> \r\r\n{rule}").encode())
+signal.signal(signal.SIGWINCH, draw)
 draw()
 while True:
     time.sleep(1)
@@ -96,6 +111,30 @@ def until(pred, timeout=30):
     return None
 
 
+async def parts(sid, resize=None):
+    """The replay as the page asks for it: [cols, rows, what was written at that size], until "live".
+    With `resize`, that size is asked for, and what comes in the second after is the last part."""
+    out = []
+    async with aiohttp.ClientSession() as http, http.ws_connect(f"http://127.0.0.1:{PORT}/ws/term/{sid}?sizes=1") as ws:
+        async def read(seconds):
+            while True:
+                try:
+                    msg = await ws.receive(timeout=seconds)
+                except asyncio.TimeoutError:
+                    return
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    out[-1][2] += msg.data.decode("utf-8", "replace")
+                elif (m := json.loads(msg.data))["type"] == "live":
+                    return
+                else:
+                    out.append([m["cols"], m["rows"], ""])
+        await read(5)
+        if resize:
+            await ws.send_str(json.dumps({"type": "resize", "cols": resize[0], "rows": resize[1]}))
+            await read(1)
+    return out
+
+
 async def watch(sid, seconds):
     """What a page opening the terminal now gets: the replay, then what comes in `seconds`."""
     out = bytearray()
@@ -119,12 +158,14 @@ tmp = Path(tempfile.mkdtemp(prefix="mute-rs.", dir="/tmp"))  # short: dtach sock
 state, cfg = tmp / "state", tmp / "config.toml"
 cfg.write_text('[ntfy]\npush_cmd = ""\n')
 (tmp / "probe.py").write_text(PROBE)
+(tmp / "box.py").write_text(BOX)
 sids = []
 proc = start()
 try:
     shell = call("POST", "/api/sessions", {"name": "shell", "cwd": str(tmp)})["id"]
     probe = call("POST", "/api/sessions", {"name": "probe", "cwd": str(tmp), "command": f"python3 {tmp / 'probe.py'}"})["id"]
-    sids += [shell, probe]
+    box = call("POST", "/api/sessions", {"name": "box", "cwd": str(tmp), "command": f"python3 {tmp / 'box.py'}"})["id"]
+    sids += [shell, probe, box]
     if real_claude:
         # In the repo, which Claude already trusts (a new folder stops it at its trust prompt).
         claude = call("POST", "/api/sessions", {"name": "claude", "cwd": str(ROOT / "tests"),
@@ -134,20 +175,43 @@ try:
     call("POST", f"/api/sessions/{shell}/send", {"text": "echo BEFORE-$((6*7))"})
     check("the shell answers", bool(until(lambda: "BEFORE-42" in screen(shell))), screen(shell))
     check("the probe draws", bool(until(lambda: "PROBE DRAWN 1" in screen(probe))), screen(probe))
+    asyncio.run(parts(shell, (133, 45)))
+    call("POST", f"/api/sessions/{shell}/send", {"text": "echo WIDE-$((6*7))"})
+    until(lambda: "WIDE-42" in screen(shell))
+    asyncio.run(parts(shell, (56, 38)))
+    call("POST", f"/api/sessions/{shell}/send", {"text": "echo NARROW-$((6*7))"})
+    until(lambda: "NARROW-42" in screen(shell))
+
+    def at(got, word):
+        return [x[:2] for x in got if word in x[2]]
+    sizes = asyncio.run(parts(shell))
+    check("each part of the replay comes after its size", at(sizes, "WIDE-42") == [[133, 45]] and at(sizes, "NARROW-42") == [[56, 38]], sizes)
     if real_claude:
         check("Claude draws its prompt", bool(until(lambda: "? for shortcuts" in screen(claude) or "❯" in screen(claude), 60)),
               screen(claude))
+    until(lambda: "BOX" in screen(box))
+    for size in ((133, 45), (56, 38), (150, 40)):
+        asyncio.run(parts(box, size))
+    said = [x[:2] for x in asyncio.run(parts(box))]
+    check("a box drawn at three sizes", said[-3:] == [[133, 45], [56, 38], [150, 40]], said)
     rows = json.loads((state / "sessions.json").read_text())[probe]["size"][1]
 
     stop(proc)
-    kept = {sid: (state / "replay" / f"{sid}.bin").read_bytes() if (state / "replay" / f"{sid}.bin").is_file() else b""
+    kept = {sid: (state / "replay" / f"{sid}.bin").read_bytes().partition(b"\n")[2] if (state / "replay" / f"{sid}.bin").is_file() else b""
             for sid in sids}
     check("its screen is kept while mute is down", (state / "replay" / f"{shell}.bin").is_file()
           and b"BEFORE-42" in (state / "replay" / f"{shell}.bin").read_bytes())
     check("only by its owner", (state / "replay" / f"{shell}.bin").is_file()
           and (state / "replay" / f"{shell}.bin").stat().st_mode & 0o077 == 0)
+    old = state / "replay" / f"{box}.bin"
+    old.write_bytes(old.read_bytes().partition(b"\n")[2])  # as a mute from before leaves it
     proc = start()
 
+    guessed = [x for x in asyncio.run(parts(box)) if "BOX" in x[2]]
+    check("kept without its sizes, they are read off what it drew", [x[:2] for x in guessed][-3:] == [[133, 45], [56, 38], [150, 40]]
+          and all(f"BOX {c}x{r}" in text for c, r, text in guessed[-3:]), guessed)
+    again = asyncio.run(parts(shell))
+    check("…and after the restart too", at(again, "WIDE-42") == [[133, 45]] and at(again, "NARROW-42") == [[56, 38]], again)
     got = asyncio.run(watch(shell, 2))
     check("after the restart, a shell's terminal shows what it showed", "BEFORE-42" in got, repr(got[-300:]))
     check("the kept screen is used once", not (state / "replay" / f"{shell}.bin").exists())
