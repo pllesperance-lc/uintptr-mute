@@ -8,7 +8,7 @@ Runs its own throwaway mute on port 7715 (its own state and config in /tmp; neve
 - "the computer restarts": every session's dtach dies first, then mute gets SIGTERM a second
   later, as at a shutdown where the sessions go just before mute;
 - mute starts again on the same state: the three come back under their ids, names and project;
-  the shell in its folder, Claude resumed in its conversation (it still knows the code word),
+  the shell in its folder, Claude carries on its conversation (it still knows the code word),
   its cut-off turn shown as to review, and the third as a shell.
 Your own settings' hooks are left out (--setting-sources project,local), as in claude_live.py.
 """
@@ -142,7 +142,7 @@ try:
     text = lambda sid: " | ".join(e["text"] for e in log if e.get("session") == sid)  # noqa: E731
     check("the shell's log says it was brought back", "Brought back after a restart, as a shell" in text(shell), text(shell))
     check("the third comes back as a shell, not Claude", "as a shell" in text(ghost) and "Claude resumed" not in text(ghost), text(ghost))
-    check("Claude's log says it was resumed, its turn cut off", "Claude resumed in its conversation (its turn was cut off" in text(claude), text(claude))
+    check("Claude's log says it was resumed, its turn cut off", "Claude carries on its conversation (its turn was cut off" in text(claude), text(claude))
     c = wait(claude, lambda x: x["hooks"] and x["agent"] == "claude", "Claude resumed, reporting through hooks", 90)
     check("its cut-off turn is to review", c["bucket"] == "done" and not c["seen"], (c["bucket"], c["seen"]))
     check("its last words are kept", "noted" in c["last_message"].lower(), c["last_message"])

@@ -38,6 +38,8 @@
   <span class="split"><button id="new-shell" class="btn primary small" data-act="new-shell" title="New shell (Alt+Shift+T)">+ New shell</button><button class="btn primary small more" data-act="new-session" title="New session… (Claude, a first prompt, an earlier conversation; n)" aria-label="New session…"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></span>
   <span id="conn" class="conn off" title="Not connected to the server" role="img" aria-label="Not connected"></span>
 </header>
+<!-- After a restart of the computer: the sessions waiting for ubw (heldBar in app.js). -->
+<section id="held" aria-label="Sessions waiting for ubw" hidden></section>
 <div id="body">
   <nav id="activity" aria-label="Side panel">
     <button type="button" data-act="activity" data-side="explorer" title="Explorer: projects, sub-projects and their sessions (g p)" aria-label="Explorer">

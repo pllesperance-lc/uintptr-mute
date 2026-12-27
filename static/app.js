@@ -428,7 +428,8 @@ function lineFor(s) {
     case 'snoozed': return `Snoozed until ${clock(s.snooze)} · ${s.need?.title || ''}`;
     case 'done': return firstLine(s.last_message) || (s.state === 'idle' ? 'Waiting for your first prompt' : 'Turn finished');
     case 'parked': return s.pin?.reason || 'Parked';
-    default: return s.fg ? `Running ${s.fg}` : (/^(~|\/)/.test(s.title) ? showPath(s.title, hostOf(s)) : s.title || showPath(s.cwd, hostOf(s)));  // a shell's title is often its folder
+    default: if (s.pending) return 'Waiting for its shell to be ready';
+      return s.fg ? `Running ${s.fg}` : (/^(~|\/)/.test(s.title) ? showPath(s.title, hostOf(s)) : s.title || showPath(s.cwd, hostOf(s)));  // a shell's title is often its folder
   }
 }
 
@@ -554,6 +555,9 @@ function render() {
   else if ($('#side').firstChild) $('#side').replaceChildren();
   patch(view, html);
   if (desk) patch($('#status'), statusBar());
+  const held = heldBar();
+  $('#held').hidden = !held;
+  patch($('#held'), held);
   $('#new-shell').title = `New shell ${hereText()} (Alt+Shift+T)`;
   if (notesOpen) renderNotes();
   if (settingsOpen) renderSettings();
@@ -578,6 +582,20 @@ function afterRender(needs) {
   }
   // Drop terminals of sessions that are gone.
   for (const id of terms.keys()) if (!sess(id)) disposeTerm(id);
+}
+
+// After a restart of the computer, its sessions are held until ubw is unlocked (asked for on
+// 2026-12-27: each shell stopped at its password, and Claude didn't start): a line per computer
+// under the top bar, on every page. Unlock opens one of them, whose shell asks the password; the
+// rest come back by themselves once it is given, there or in any other terminal.
+function heldBar() {
+  const row = (name, h) => {
+    const n = h.count, open = h.unlock && [route.id, route.sub].includes(h.unlock);
+    const what = `${n}${h.unlock ? ' more' : ''} session${n === 1 ? '' : 's'}${name ? ` on ${name}` : ''}`;
+    return `<div class="heldrow" data-key="held-${esc(name)}"><span class="what" title="${esc(h.names.join(', '))}"><b>${esc(what)}</b> ${n === 1 ? 'waits' : 'wait'} for ubw${open ? ': type its password in this terminal' : ''}</span>
+      ${open ? '' : btn('held-unlock', 'Unlock', { host: name }, 'small primary')}${btn('held-now', 'Bring back anyway', { host: name }, 'small ghost')}</div>`;
+  };
+  return [['', S.held], ...(S.hosts || []).map(h => [h.name, h.held])].filter(([, h]) => h).map(([name, h]) => row(name, h)).join('');
 }
 
 // The bar along the bottom: counts by state on the left, what is open on the right.
@@ -3467,6 +3485,17 @@ const ACTIONS = {
   'host-menu': d => hostMenu(d.host, lastPoint.x, lastPoint.y),
   'host-login': d => loginDialog(d.host),
   'host-logout': d => act(api('POST', `/api/hosts/${encodeURIComponent(d.host)}/logout`), `Logged out of ${d.host}`),
+  'held-unlock': async d => {
+    const s = await act(api('POST', '/api/held', { action: 'unlock', ...(d.host ? { host: d.host } : {}) }));
+    if (!s) return;
+    learn('sessions', s);
+    probeEvents();
+    go(openHref(s));
+  },
+  'held-now': async d => {
+    if (await confirmBox('Bring the sessions back now?', 'Each of their shells will ask for ubw\'s password by itself, and Claude starts in each once you have answered there.', 'Bring them back'))
+      await act(api('POST', '/api/held', { action: 'now', ...(d.host ? { host: d.host } : {}) }));
+  },
   'reconnect-host': d => act(api('POST', `/api/hosts/${encodeURIComponent(d.host)}/reconnect`), `Connecting to ${d.host}…`),
   'remove-host': async d => {
     const h = remoteHost(d.host);

@@ -128,7 +128,7 @@ try:
     check("it comes back with its colour", back.get("color") == "#4ade80", back.get("color"))
     check("and in full screen", back.get("full") is True, back.get("full"))
     log = (tmp / "mute.log").read_text()
-    check("the log says so", f"Claude resumed in conversation {CID}" in log,
+    check("the log says so", f"to resume Claude conversation {CID}" in log,
           " | ".join(x for x in log.splitlines() if "brought back" in x or "bringing back" in x))
 finally:
     for s in sids:

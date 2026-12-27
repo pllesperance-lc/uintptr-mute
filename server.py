@@ -40,6 +40,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tomllib
@@ -105,6 +106,13 @@ CLAUDE_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*")
 STOPPING = False
 GONE: dict[str, tuple[float, dict[str, Any]]] = {}
 ENDED_GRACE = 5.0
+# The sessions still to bring back, by id: all of them for as long as ubw is locked (UBW_LOCKED,
+# see unlock_loop), until BRING is set. They stay in sessions.json, so a restart loses none.
+# UNLOCK_SID: the one brought back first, for its shell to ask ubw's password.
+HELD: dict[str, dict[str, Any]] = {}
+UBW_LOCKED = False
+UNLOCK_SID = ""
+BRING = asyncio.Event()
 
 
 def load_config() -> dict[str, Any]:
@@ -296,6 +304,8 @@ class Bus:
                 metas.setdefault(sid, meta)
             else:
                 del GONE[sid]
+        for sid, meta in HELD.items():
+            metas.setdefault(sid, meta)
         write_json(STATE / "sessions.json", metas)
         write_json(STATE / "projects.json", PROJECTS)
         write_json(STATE / "notifications.json", NOTES)
@@ -318,6 +328,7 @@ def snapshot() -> dict[str, Any]:
         "folds": folds_view(),
         "prefs": prefs_view(),
         "hosts": [r.view() for r in HOSTS.values()],
+        "held": held_view(),
     }
     if not REMOTE:
         snap["remote_dir"] = str(remote_settings()["dir"]).strip("/")
@@ -643,7 +654,11 @@ class Session:
         self.notified: float = meta.get("notified", 0)
         self.log: list[dict[str, Any]] = meta.get("log", [])
         self.size: tuple[int, int] = tuple(meta.get("size") or (120, 36))  # type: ignore[assignment]
+        self.command: str = meta.get("command", "")  # to type once its shell is at its prompt (command_loop)
+        self.resume: str = meta.get("resume", "")    # the Claude conversation it is to carry on, until Claude runs
         # Live only.
+        self.command_since = now()
+        self.tty = ""  # its shell's terminal
         self.title = ""
         self.fg = ""            # the terminal's foreground program
         self.fg_agent = ""      # fg, if it is a known agent
@@ -669,7 +684,7 @@ class Session:
     def meta(self) -> dict[str, Any]:
         keys = ("name", "project", "cwd", "created", "order", "color", "full", "agent", "fg_agent", "hooks", "claude_id", "transcript",
                 "state", "since", "need", "pin", "seen", "snooze", "activity", "last_message",
-                "last_prompt", "queued", "todos", "notified", "log")
+                "last_prompt", "queued", "todos", "notified", "log", "command", "resume")
         meta = {k: getattr(self, k) for k in keys}
         meta["size"] = list(self.term.size if self.term else self.size)
         return meta
@@ -699,6 +714,7 @@ class Session:
             "last_message": self.last_message[-3000:], "last_prompt": self.last_prompt,
             "queued": self.queued, "todos": self.todos, "subagents": self.subagents,
             "last_output": self.last_output, "bucket": self.bucket(),
+            "pending": bool(self.command),
             "preview": self.term.preview_lines() if self.term else [],
         }
 
@@ -905,6 +921,7 @@ class Session:
         self.hooks = True
         self.agent = "claude"
         self.claude_id = cid or self.claude_id
+        self.resume = ""
         self.transcript = str(ev.get("transcript_path") or self.transcript)
         if ev.get("cwd"):
             self.cwd = str(ev["cwd"])
@@ -1160,8 +1177,8 @@ class Session:
                 cid = str(json.loads((CLAUDE_HOME / "sessions" / f"{fg_pid}.json").read_text())["sessionId"])
             except (OSError, ValueError, KeyError, TypeError):
                 cid = ""
-            if CONVO_ID.fullmatch(cid) and cid != self.claude_id:
-                self.claude_id = cid
+            if CONVO_ID.fullmatch(cid) and (cid != self.claude_id or self.resume):
+                self.claude_id, self.resume = cid, ""
                 changed = True
         if self.hooks:
             # Claude killed without a SessionEnd: the shell is back in the foreground.
@@ -1478,6 +1495,67 @@ async def proc_table() -> dict[int, tuple[int, int, int, str]] | None:
             pid, ppid, pgid, tpgid = (int(x) for x in parts[:4])
             procs[pid] = (ppid, pgid, tpgid, parts[4] if len(parts) > 4 else "")
     return procs
+
+
+def shell_waits(s: Session, procs: dict[int, tuple[int, int, int, str]] | None) -> bool:
+    """Whether a session's shell is at its prompt, and not still in its profile, which may ask
+    something: a command typed at a password prompt is a wrong password (2026-12-27: `claude
+    --resume …` went to ubw's in every session, at the restart of the computer)."""
+    if not s.term:
+        return False
+    if s.term.bracketed_paste():
+        return True  # bash, zsh and fish ask for marked pastes at their prompt, and only there
+    if not s.shell_pid:
+        try:
+            s.shell_pid = int(pid_path(s.id).read_text().strip())
+        except (OSError, ValueError):
+            return False
+    if procs is None or any(p[0] == s.shell_pid for p in procs.values()):
+        return False  # it runs something
+    try:
+        s.tty = s.tty or os.readlink(f"/proc/{s.shell_pid}/fd/0")
+    except OSError:  # a Mac
+        out = subprocess.run([PS or "ps", "-o", "tty=", "-p", str(s.shell_pid)], capture_output=True, text=True, check=False).stdout.strip()
+        s.tty = f"/dev/{out}" if re.fullmatch(r"tty\w+|pts/\d+", out) else ""
+    try:
+        fd = os.open(s.tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            mode = termios.tcgetattr(fd)[3]
+        finally:
+            os.close(fd)
+    except (OSError, termios.error):
+        return False
+    if not mode & termios.ICANON:
+        return True  # its line editor has the terminal (an old bash, such as the Mac's)
+    # A shell without a line editor, or with it turned off: nothing tells its prompt from a
+    # profile that sleeps, but a password would not be echoed.
+    known = os.path.basename(SHELL) in ("bash", "zsh", "fish")
+    return bool(mode & termios.ECHO) and now() - s.command_since > (10 if known else 0.3)
+
+
+async def command_loop() -> None:
+    """Type what a new session is to run once its shell is at its prompt: at once most of the
+    time, or when the person has answered what its profile asks."""
+    while True:
+        waiting = [s for s in Session.all.values() if s.command]
+        if not waiting:
+            await asyncio.sleep(0.1)
+            continue
+        procs = None
+        if any(s.term and not s.term.bracketed_paste() for s in waiting):
+            procs = await proc_table()
+        for s in waiting:
+            try:  # one session must not keep the others from starting
+                if not s.term or not s.command or not shell_waits(s, procs):
+                    continue
+                command, s.command = s.command, ""
+                log.info("session %s (%s): its shell was ready after %.1f s; running %s", s.id, s.label(), now() - s.command_since, short(command, 120))
+                await asyncio.wait_for(s.term.write(command.encode() + b"\r"), 20)
+            except Exception:  # noqa: BLE001
+                s.command = ""
+                log.warning("session %s (%s): could not start what it was to run", s.id, s.label(), exc_info=True)
+            Bus.changed()
+        await asyncio.sleep(0.15 if any(now() - s.command_since < 10 for s in waiting) else 1)
 
 
 async def scan_loop() -> None:
@@ -3779,7 +3857,8 @@ class Remote:
                 "agents": snap.get("agents", []) if self.state == "online" else [],
                 "default_folder": snap.get("default_folder", ""),
                 "claude": (snap.get("remote") or {}).get("claude", {}),
-                "need": self.need, "by_password": self.by_password}
+                "need": self.need, "by_password": self.by_password,
+                "held": tag_held(self.name, snap.get("held")) if self.state == "online" else None}
 
     def start(self) -> None:
         self.task = asyncio.create_task(self.run())
@@ -3795,7 +3874,8 @@ class Remote:
                 raise
             except Exception as e:  # noqa: BLE001 - shown in the Explorer, tried again
                 self.need = login_need(e.said) if isinstance(e, SshError) else ""
-                self.set("offline", NEEDS.get(self.need) or short(e, 300))
+                self.set("offline", "ubw, which has your key, is locked: tried again once it is unlocked" if UBW_LOCKED and self.need == "password"
+                         else NEEDS.get(self.need) or short(e, 300))
                 log.warning("computer %s: %s", self.name, e)
             await self.close_link()
             if self.need:
@@ -4085,6 +4165,10 @@ def take_notes(r: Remote, notes: list[dict[str, Any]]) -> None:
         n["remote"], n["host"] = key, r.name
 
 
+def tag_held(name: str, held: dict[str, Any] | None) -> dict[str, Any] | None:
+    return {**held, "unlock": f"{held['unlock']}@{name}" if held["unlock"] else ""} if held else None
+
+
 def remote_parts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sessions: list[dict[str, Any]] = []
     projects: list[dict[str, Any]] = []
@@ -4363,10 +4447,10 @@ async def to_remote(request: web.Request, handler):
         sid, host = split_id(parts[2])
         if host:
             return await ws_term_remote(request, host, sid)
-    elif request.method == "POST" and request.path in ("/api/sessions", "/api/projects") and request.content_type == "application/json":
+    elif request.method == "POST" and request.path in ("/api/sessions", "/api/projects", "/api/held") and request.content_type == "application/json":
         body = await request.json()
         if isinstance(body, dict):
-            ref = body.get("project") if request.path == "/api/sessions" else body.get("parent")
+            ref = body.get("parent") if request.path == "/api/projects" else body.get("project")
             host = str(body.get("host") or "") or split_id(ref)[1]
             if host:
                 r = HOSTS.get(host)
@@ -4640,7 +4724,7 @@ def running_claudes() -> dict[str, int]:
     return {cid: pid for cid, pid in found.items() if pid in alive}
 
 
-def conversation(path: Path, running: dict[str, int], in_mute: dict[str, tuple[str, str]]) -> dict[str, Any] | None:
+def conversation(path: Path, running: dict[str, int], in_mute: dict[str, tuple[str, str, bool]]) -> dict[str, Any] | None:
     try:
         st = path.stat()
     except OSError:
@@ -4658,14 +4742,14 @@ def conversation(path: Path, running: dict[str, int], in_mute: dict[str, tuple[s
     if not info:
         return None
     cid = path.stem
-    sid, label = in_mute.get(cid, ("", ""))
-    is_open = "mute" if cid in running and sid else "elsewhere" if cid in running else ""
+    sid, label, soon = in_mute.get(cid, ("", "", False))
+    is_open = "mute" if sid and (soon or cid in running) else "elsewhere" if cid in running else ""
     return {**info, "id": cid, "folder": tilde(info["cwd"]), "time": st.st_mtime,
             "missing": not os.path.isdir(info["cwd"]), "open": is_open,
             "open_sid": sid if is_open == "mute" else "", "open_label": label if is_open == "mute" else ""}
 
 
-def list_conversations(in_mute: dict[str, tuple[str, str]], limit: int = 80, days: int = 30) -> list[dict[str, Any]]:
+def list_conversations(in_mute: dict[str, tuple[str, str, bool]], limit: int = 80, days: int = 30) -> list[dict[str, Any]]:
     """The most recent conversations, newest first."""
     since, files = now() - days * 86400, []
     for p in (CLAUDE_HOME / "projects").glob("*/*.jsonl"):
@@ -4685,15 +4769,17 @@ def list_conversations(in_mute: dict[str, tuple[str, str]], limit: int = 80, day
     return out
 
 
-def find_conversation(cid: str, in_mute: dict[str, tuple[str, str]]) -> dict[str, Any] | None:
+def find_conversation(cid: str, in_mute: dict[str, tuple[str, str, bool]]) -> dict[str, Any] | None:
     for p in (CLAUDE_HOME / "projects").glob(f"*/{cid}.jsonl"):
         return conversation(p, running_claudes(), in_mute)
     return None
 
 
-def claude_ids() -> dict[str, tuple[str, str]]:
-    """Claude conversation id -> (session id, label), for mute's sessions that ran Claude."""
-    return {s.claude_id: (s.id, s.label()) for s in Session.all.values() if s.claude_id}
+def claude_ids() -> dict[str, tuple[str, str, bool]]:
+    """Claude conversation id -> (session id, label, whether Claude is about to start there), for
+    mute's sessions that ran Claude or will once their shell is ready."""
+    ids = {s.claude_id: (s.id, s.label(), False) for s in Session.all.values() if s.claude_id}
+    return ids | {s.resume: (s.id, s.label(), True) for s in Session.all.values() if s.resume and s.command}
 
 
 async def api_conversations(request: web.Request) -> web.Response:
@@ -4737,8 +4823,7 @@ async def api_session_create(request: web.Request) -> web.Response:
                  f", resuming Claude conversation {resume}" if resume else "", ", with a first prompt" if prompt else "")
     if command and s.term:
         s.prompted = bool(body.get("prompt"))
-        await asyncio.sleep(0.3)
-        await s.term.write(command.encode() + b"\r")
+        s.command, s.command_since, s.resume = command, now(), resume
         s.add_log("you", f"Started: {short(command, 200)}")
     if project:
         project_log(PROJECTS[project], "you", f"Started session {s.label()}")
@@ -4746,17 +4831,107 @@ async def api_session_create(request: web.Request) -> web.Response:
     return web.json_response(s.view())
 
 
-async def restore_sessions(dead: dict[str, dict[str, Any]]) -> None:
-    """Sessions that ended while mute was not running, which is what restarting the computer does,
-    brought back (asked for on 2026-12-16), oldest first. See restore_session."""
-    log.info("bringing back %d sessions that ended while mute was not running", len(dead))
-    for sid, meta in sorted(dead.items(), key=lambda kv: kv[1].get("created") or 0):
-        if sid in Session.all:
-            continue
+async def ubw_locked() -> bool:
+    """Whether a shell would stop at ubw's password here. The user's profile runs `ubw auth` (their
+    Bitwarden client, which is also their ssh agent), so mute asks the same command, without a
+    terminal: it fails at once instead of asking. False without ubw, or with one never set up,
+    which asks nothing: mute then starts as it always did."""
+    program = find_program("ubw")
+    if not program:
+        return False
+    with tempfile.TemporaryFile() as err:  # not a pipe: the agent it may start would keep it open
         try:
-            await restore_session(sid, meta)
-        except Exception:  # noqa: BLE001 - one session must not keep the others away
-            log.warning("session %s: could not bring it back", sid, exc_info=True)
+            proc = await asyncio.create_subprocess_exec(program, "auth", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                                                        stderr=err, start_new_session=True)
+        except OSError as e:
+            log.warning("ubw: %s", e)
+            return False
+        try:
+            code = await asyncio.wait_for(proc.wait(), 15)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return True
+        err.seek(0)
+        said = err.read()
+    return code != 0 and b"missing email" not in said and b"missing server url" not in said
+
+
+async def unlock_loop() -> None:
+    """Hold the sessions to bring back for as long as ubw is locked, as it is after a restart of
+    the computer (asked for on 2026-12-27): each shell would ask its password, and Claude would
+    not start. Then the other computers its key opens are tried again."""
+    global UBW_LOCKED
+    try:
+        while await ubw_locked():
+            if not UBW_LOCKED:
+                UBW_LOCKED = True
+                log.info("ubw is locked: %d sessions wait for it", len(HELD))
+                Bus.changed()
+            await asyncio.sleep(2)
+    except Exception:  # noqa: BLE001 - never hold them for something nobody can unlock
+        log.warning("ubw: could not tell whether it is locked", exc_info=True)
+    if UBW_LOCKED:
+        UBW_LOCKED = False
+        log.info("ubw is unlocked")
+        for r in HOSTS.values():
+            if r.state != "online":
+                r.wake.set()
+        Bus.changed()
+    BRING.set()
+
+
+def held_view() -> dict[str, Any] | None:
+    """For the page: the sessions waiting for ubw, and the one whose shell asks its password."""
+    if not UBW_LOCKED or not HELD or BRING.is_set():
+        return None
+    return {"count": len(HELD), "names": [str(m.get("name") or os.path.basename(str(m.get("cwd") or "").rstrip("/"))) for m in HELD.values()][:40],
+            "unlock": UNLOCK_SID if UNLOCK_SID in Session.all else ""}
+
+
+async def api_held(request: web.Request) -> web.Response:
+    """The page's two buttons while sessions wait for ubw. "unlock": one is brought back now, the
+    last one used, for its shell to ask the password; the same one when asked again. "now": all
+    of them, each asking for itself."""
+    global UNLOCK_SID
+    action = str((await body_json(request)).get("action") or "")
+    if action not in ("unlock", "now"):
+        raise web.HTTPBadRequest(text="action must be unlock or now")
+    if action == "now":
+        log.info("bringing the sessions back without waiting for ubw, asked from %s", client(request))
+        BRING.set()
+        Bus.changed()
+        return web.json_response({"ok": True})
+    async with RESTORING:
+        if UNLOCK_SID not in Session.all:
+            if not HELD:
+                raise web.HTTPConflict(text="No session is waiting any more")
+            sid = max(HELD, key=lambda k: float(HELD[k].get("since") or 0))
+            await restore_session(sid, HELD[sid])
+            HELD.pop(sid, None)
+            UNLOCK_SID = sid
+            Bus.changed()
+    return web.json_response(Session.all[UNLOCK_SID].view())
+
+
+RESTORING = asyncio.Lock()  # one at a time: the page's Unlock, and restore_sessions
+
+
+async def restore_sessions() -> None:
+    """Sessions that ended while mute was not running (HELD), which is what restarting the computer
+    does, brought back (asked for on 2026-12-16), oldest first, once ubw is unlocked. See
+    restore_session."""
+    await BRING.wait()
+    log.info("bringing back %d sessions that ended while mute was not running", len(HELD))
+    for sid in sorted(HELD, key=lambda k: HELD[k].get("created") or 0):
+        async with RESTORING:
+            if sid not in HELD:
+                continue
+            try:
+                await restore_session(sid, HELD[sid])
+            except Exception:  # noqa: BLE001 - one session must not keep the others away
+                log.warning("session %s: could not bring it back", sid, exc_info=True)
+            HELD.pop(sid, None)
+    Bus.changed()
 
 
 async def restore_session(sid: str, meta: dict[str, Any]) -> None:
@@ -4767,9 +4942,10 @@ async def restore_session(sid: str, meta: dict[str, Any]) -> None:
     project = str(meta.get("project") or "")
     if project not in PROJECTS:
         project = ""
-    # Claude was running there: its hooks said so, or (without hooks) the terminal showed it.
+    # Claude was running there: its hooks said so, or (without hooks) the terminal showed it. Or it
+    # was about to, when the computer (or mute) stopped again.
     claude = meta.get("agent") == "claude" or meta.get("fg_agent") == "claude"
-    cid = str(meta.get("claude_id") or "") if claude else ""
+    cid = str((meta.get("claude_id") if claude else "") or meta.get("resume") or "")
     cwd, command, why = str(meta.get("cwd") or ""), "", ""
     if cid and CONVO_ID.fullmatch(cid):
         convo = await asyncio.to_thread(find_conversation, cid, claude_ids())
@@ -4799,14 +4975,13 @@ async def restore_session(sid: str, meta: dict[str, Any]) -> None:
         sock_path(sid).unlink(missing_ok=True)
     s = await Session.spawn(str(meta.get("name") or ""), project, cwd, sid=sid, meta=keep)
     if command and s.term:
-        await asyncio.sleep(0.3)
-        await s.term.write(command.encode() + b"\r")
-        s.add_log("mute", "Brought back after a restart: Claude resumed in its conversation"
+        s.command, s.command_since, s.resume = command, now(), cid
+        s.add_log("mute", "Brought back after a restart: Claude carries on its conversation"
                   + (" (its turn was cut off: tell it to carry on)" if cut else ""))
     else:
         s.add_log("mute", f"Brought back after a restart, as a shell in {tilde(cwd)}" + (f" ({why})" if why else ""))
     log.info("session %s (%s): brought back after a restart, %s%s", sid, s.label(),
-             f"Claude resumed in conversation {cid}" if command else "as a shell", f" ({why})" if why else "")
+             f"to resume Claude conversation {cid}" if command else "as a shell", f" ({why})" if why else "")
     Bus.changed()
 
 
@@ -5236,6 +5411,9 @@ async def api_project_delete(request: web.Request) -> web.Response:
     up = p.get("parent", "") if p.get("parent", "") in PROJECTS else ""
     for s in project_sessions(p["id"]):
         s.project = up
+    for meta in HELD.values():
+        if meta.get("project") == p["id"]:
+            meta["project"] = up
     for child in PROJECTS.values():
         if child.get("parent") == p["id"]:
             child["parent"] = up
@@ -5527,9 +5705,10 @@ async def on_startup(app: web.Application) -> None:
     if not push_on():
         log.info("notes: pushing to the phone is off (the bell's switch)")
     await asyncio.to_thread(prune_files)
-    app["tasks"] = [asyncio.create_task(t()) for t in (scan_loop, waiting_loop, push_loop, gh_loop)]
+    app["tasks"] = [asyncio.create_task(t()) for t in (scan_loop, command_loop, waiting_loop, push_loop, gh_loop, unlock_loop)]
     if dead:
-        app["tasks"].append(asyncio.create_task(restore_sessions(dead)))
+        HELD.update(dead)
+        app["tasks"].append(asyncio.create_task(restore_sessions()))
     if REMOTE:
         start_install_claude()
     else:
@@ -5742,6 +5921,7 @@ def main() -> None:
         web.get("/ws/events", ws_events),
         web.get("/ws/term/{id}", ws_term),
         web.patch("/api/here", api_here),
+        web.post("/api/held", api_held),
         web.patch("/api/folds", api_folds),
         web.patch("/api/prefs", api_prefs),
         web.get("/api/hosts/ssh", api_ssh_hosts),

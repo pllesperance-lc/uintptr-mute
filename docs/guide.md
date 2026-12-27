@@ -28,6 +28,10 @@ Restarting the server does not end any session: it re-attaches to them. A termin
 
 Restarting the computer does end them, but mute brings them back when it next starts: each session under its old name and project, a shell in its folder, and Claude resumed in its conversation (`claude --resume`) where Claude was running. Their scrollback and whatever ran in them (a build, a server) are gone. A turn the restart cut off shows as to review, and the session's log says it was brought back. A session you closed, or left with `exit`, stays closed. The same holds on other computers: their sessions come back when mute reaches them again.
 
+Claude is started in a session once its shell is at its prompt, never while the login profile is still running or asking something. Until then the session's line says "Waiting for its shell to be ready".
+
+**With ubw.** If [ubw](https://github.com/uintptr/ubw) is installed and its vault is locked, as it is after a restart of the computer, every shell whose profile runs `ubw auth` would ask for its password. So mute starts, and the page works, but the sessions wait, and a line under the top bar says how many. **Unlock** opens the one you used last, whose shell asks the password. Once ubw is unlocked, there or in any other terminal, all the others come back by themselves, and the other computers whose key ubw holds are tried again. **Bring back anyway** doesn't wait: each shell then asks for itself, and its Claude starts once you have answered there. Another computer with a ubw of its own has its own line and its own Unlock. There is nothing to set: without ubw, or with one never logged in to, sessions come back at once.
+
 ### As a service
 
 `services/install.py` installs mute as a service of the logged-in user, as webterm's are: a LaunchAgent on macOS, a systemd user service on Linux. It starts at login, restarts if it stops, and needs no terminal open.

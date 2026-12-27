@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""A stand-in for Claude with mute's hooks, for tests/unlock_test.py: says it started in the
+conversation it resumes (bin/mute-hook, the real one), then waits. No network."""
+import json
+import os
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+cid = args[args.index("--resume") + 1] if "--resume" in args else "00000000-0000-4000-8000-00000000000f"
+if "--settings" in args:
+    subprocess.run([os.path.join(os.environ["MUTE_BIN"], "mute-hook")], check=False, input=json.dumps(
+        {"hook_event_name": "SessionStart", "source": "resume", "session_id": cid, "transcript_path": "/nonexistent", "cwd": os.getcwd()}).encode())
+print(f"fake claude in conversation {cid}", flush=True)
+time.sleep(900)
