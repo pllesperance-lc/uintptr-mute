@@ -30,7 +30,7 @@ from urllib.parse import urlencode
 import aiohttp
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import U, call  # noqa: E402
+from common import ROOT, U, call  # noqa: E402
 
 failed = []
 
@@ -218,6 +218,18 @@ r = call("POST", f"/api/sessions/{sid}/stop")
 check("Stop goes there, and sees the turn end", r.get("ok") is True and r.get("stopped") is True, r)
 wait_for("a plain shell again", lambda: not far_sess(sid)["agent"])
 typed(sid, "true")  # there is no agent here: the Esc waits for bash, which takes it with the next key
+# What it gives back is the draft of the line here: the page's prefs are this computer's.
+with open(os.path.join(h["home"], "prompt.txt"), "w") as f:
+    f.write("Write a story.\nNo ghosts.")
+boxed = call("POST", "/api/sessions", {"host": "fakebox", "name": "far box", "command": f"python3 -I {ROOT}/tests/fake/box.py ~/prompt.txt"})["id"]
+wait_for("an agent at work there", lambda: (x := next((s for s in call("GET", "/api/state")["sessions"] if s["id"] == boxed), None)) and x["state"] == "working" and "a status line" in screen(boxed))
+key = f"draft.{boxed.replace('@', '.')}"
+r = call("POST", f"/api/sessions/{boxed}/stop", {"draft": key})
+d = call("GET", "/api/state")["prefs"].get(key) or {}
+check("its message comes back from there", r.get("prompt") == "Write a story.\nNo ghosts.", r)
+check("…and is a draft here, for that session", d.get("text") == r.get("prompt") and d.get("sid") == boxed, d)
+call("PATCH", "/api/prefs", {key: None})
+call("DELETE", f"/api/sessions/{boxed}")
 log = call("GET", f"/api/projects/{pid}/log")
 check("its project log, with sessions as @", isinstance(log, list) and any(e.get("session") == sid for e in log), log[:2])
 folders = call("GET", "/api/folders?host=fakebox")

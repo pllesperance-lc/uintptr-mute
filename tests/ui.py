@@ -58,6 +58,10 @@ def hook(sid, name, **ev):
 def launch(pw):
     if BROWSER == "firefox":
         return pw.firefox.launch()
+    if BROWSER == "webkit":  # an iPhone's engine; MUTE_WEBKIT names a wrapper where its libraries are missing
+        return pw.webkit.launch(executable_path=os.environ.get("MUTE_WEBKIT") or None)
+    if BROWSER != "chromium":
+        sys.exit(f"no browser called {BROWSER}: chromium, firefox or webkit")
     exe = sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell"))
                  + glob.glob(os.path.expanduser("~/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac*/chrome-headless-shell")))
     return pw.chromium.launch(executable_path=exe[-1]) if exe else pw.chromium.launch()

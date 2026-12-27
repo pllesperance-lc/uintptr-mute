@@ -385,6 +385,7 @@ form.fileover { border-radius: 7px; }
 .tkeys button { flex: 1 1 0; min-width: 0; height: 38px; padding: 0; border: 1px solid var(--line2); border-radius: 7px; background: var(--panel2); color: var(--fg); font-size: 14px; white-space: nowrap; touch-action: manipulation; }
 .tkeys button:active { background: var(--work-bg); }
 .tkeys .stop { flex-grow: 1.7; }
+.tkeys .stop:disabled { opacity: .6; }
 .todo { display: flex; gap: 10px; align-items: baseline; }
 .todo .st { width: 50px; flex: none; font-size: 12px; font-weight: 600; }
 .switch { display: flex; gap: 8px; align-items: center; color: var(--soft); font-size: 13px; cursor: pointer; }

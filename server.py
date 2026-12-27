@@ -23,7 +23,6 @@ import hashlib
 import hmac
 import importlib.util
 import ipaddress
-import itertools
 import json
 import logging
 import logging.handlers
@@ -598,9 +597,14 @@ class Session:
         self.activity: str = meta.get("activity", "")
         self.last_message: str = meta.get("last_message", "")
         self.last_prompt: str = meta.get("last_prompt", "")
-        self.prompt = ""  # the last one whole
-        self.interrupted = False  # its turn, and nothing sent since (clear_restored)
-        self.clearing = asyncio.Lock()
+        self.prompt = ""  # the last one whole, and as the page sent it, if it did
+        self.sent = ""
+        self.spoke = False  # it did something in this turn, so Claude won't give the prompt back
+        self.interrupted = False  # Claude's box may hold a prompt it gave back (take_back, set_aside)
+        self.held = 0.0  # interrupted in its terminal then: what is queued waits for that prompt
+        self.aside = False  # set_aside did, for the message being sent
+        self.stopping = False  # by the page's Stop
+        self.typing = asyncio.Lock()  # what mute types is one thing at a time
         self.queued: list[str] = meta.get("queued", [])
         self.todos: list[dict[str, Any]] = meta.get("todos", [])
         self.notified: float = meta.get("notified", 0)
@@ -882,12 +886,18 @@ class Session:
             case "UserPromptSubmit":
                 self.pin = None
                 self.seen = True
-                self.last_prompt = short(ev.get("prompt"), 500)
-                self.prompt, self.interrupted = str(ev.get("prompt") or ""), False
+                self.prompt = plain_prompt(str(ev.get("prompt") or ""))
+                self.last_prompt = short(self.prompt, 500)
+                if not self.is_ours(self.prompt):
+                    self.sent = ""  # typed in its terminal
+                # What was set aside for ours to go is in the box again.
+                self.interrupted, self.aside = self.aside, False
+                self.spoke, self.held = False, 0.0
                 self.activity = "Thinking"
                 self.set_state("working")
                 self.add_log("you", self.last_prompt)
             case "PreToolUse":
+                self.spoke = self.spoke or not sub
                 if tool == "AskUserQuestion" and not sub:
                     qs = inp.get("questions") or []
                     first = qs[0].get("question", "") if qs and isinstance(qs[0], dict) else ""
@@ -955,8 +965,9 @@ class Session:
                                  else "Denied the request")
                 self.set_state("done")
                 self.seen = self.interrupted = True
-                if self.queued:  # its turn is over, as at Stop: they waited there for ever
-                    asyncio.ensure_future(self.deliver_queued())
+                # Its turn is over, as at Stop: what is queued goes, or it would wait there for ever.
+                # But not into a prompt given back to be changed (scan). Stop sends it itself.
+                self.held = 0.0 if self.stopping else now()
             case "SubagentStart":
                 self.subagents += 1
             case "SubagentStop":
@@ -974,14 +985,30 @@ class Session:
         self.set_state("idle")
         self.add_log("agent", why)
 
+    def file_parts(self, text: str) -> list[str]:
+        """The text, split around the paths of the files given to this session (keep_file), which
+        are the odd ones."""
+        return re.split(rf"({re.escape(str(STATE / 'files' / self.id))}/[A-Za-z0-9._-]+)", text)
+
+    def is_ours(self, prompt: str) -> bool:
+        """Whether a prompt is the last message mute typed: with its files' paths, or [Image #1]."""
+        parts = [re.escape(squash(x)) + (r"|\[Image#\d+\]" if i % 2 else "") for i, x in enumerate(self.file_parts(self.sent))]
+        return bool(self.sent) and bool(re.fullmatch("".join(f"(?:{x})" for x in parts), squash(prompt)))
+
     async def type_message(self, text: str) -> None:
-        """Type a message and enter it. Claude Code takes a path pasted on its own as an image, but
-        one within other text as text, and then asks to read it: so files given to this session
-        from the page (keep_file) are pasted one by one, and what is written around them apart."""
+        """Type a message and enter it (once what is being typed is)."""
+        async with self.typing:
+            await self._type_message(text)
+
+    async def _type_message(self, text: str) -> None:
+        """Claude Code takes a path pasted on its own as an image, but one within other text as
+        text, and then asks to read it: so files given to this session from the page are pasted
+        one by one, and what is written around them apart."""
         if not self.term:
             return
-        await self.clear_restored()
-        parts = re.split(rf"({re.escape(str(STATE / 'files' / self.id))}/[A-Za-z0-9._-]+)", text)
+        await self.set_aside()
+        self.sent = text
+        parts = self.file_parts(text)
         if len(parts) == 1 or "claude" not in (self.agent, self.fg_agent) or not self.term.bracketed_paste():
             await self.term.type_text(text)
             return
@@ -991,33 +1018,77 @@ class Session:
                 await asyncio.sleep(0.5 if i % 2 else 0.1)  # it reads the file before it shows [Image #1]
         await self.term.type_text("")  # Enter
 
-    async def clear_restored(self) -> str:
-        """Interrupted before it said anything, Claude puts the prompt back in its box, where the
-        next message would be added to it: take it out, and return it. Ctrl+U clears a line, then
-        joins it to the one above; unlike Ctrl+C, it does nothing to an empty box."""
-        async with self.clearing:
-            start = " ".join(self.prompt.split())[:40]
-            if not self.interrupted or not self.term or not start:
-                return ""
-            self.interrupted = False
-            if not prompt_box(self.term.lines()).startswith(start):
-                return ""
-            for _ in range(2 * self.prompt.count("\n") + 6):
+    # Interrupted before it said anything, Claude puts the prompt back in its box, where the next
+    # message would be added to it. Stop takes it out, for the page to give it back on its line; any
+    # other message sets it aside, as somebody may be changing it there (Esc, for a typo).
+
+    async def take_back(self) -> dict[str, Any]:
+        """The prompt out of Claude's box, as it was sent: {prompt, files}. {} when there is none:
+        Claude had begun to answer. {left} when only its box has all of it (a picture given in the
+        terminal). Ctrl+U clears a row of the box, or joins an empty one to the row above; unlike
+        Ctrl+C, it does nothing to an empty box."""
+        async with self.typing:
+            if not self.term or not self.prompt or self.spoke:
+                return {}
+            for _ in range(15):  # until its box is drawn: a slow computer takes a while
+                if holds(prompt_box(self.term.lines()), self.prompt):
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                return {}
+            if not self.sent and re.search(r"\[Image #\d+\]", self.prompt):
+                return {"left": True}
+            rows = 2 * self.prompt.count("\n") + 2 * len(self.prompt) // max(10, self.term.size[0] - 6)
+            for _ in range(rows + 10):
                 await self.term.write(b"\x15")
                 await asyncio.sleep(0.05)
-                left = prompt_box(self.term.lines())
-                if not left or not (left.startswith(start) or start.startswith(left)):
-                    break  # empty, or Claude's own hint in an empty one
-            return self.prompt
+                if not holds(prompt_box(self.term.lines()), self.prompt):
+                    self.interrupted = False
+                    break
+            parts = self.file_parts(self.sent or self.prompt)
+            return {"prompt": " ".join(x.strip(" ") for x in parts[::2] if x.strip(" ")),
+                    "files": [{"name": Path(x).name, "path": x} for x in parts[1::2]]}
+
+    async def set_aside(self) -> None:
+        """Before a message is typed: Ctrl+S has Claude stash what its box holds, changes included,
+        and put it back once the message is sent."""
+        if not self.interrupted or not self.term or "claude" not in (self.agent, self.fg_agent) or not prompt_box(self.term.lines()):
+            return
+        await self.term.write(b"\x13")
+        for _ in range(10):
+            await asyncio.sleep(0.1)
+            if not prompt_box(self.term.lines()):
+                self.aside = True
+                return
+        if holds(prompt_box(self.term.lines()), self.prompt):
+            raise web.HTTPConflict(text="Its box still has the message you interrupted: send or clear that first, in the terminal.")
 
     async def deliver_queued(self) -> None:
         await asyncio.sleep(0.5)
-        if self.queued and self.term and self.state in ("done", "idle"):
-            text = self.queued.pop(0)
-            self.add_log("you", f"(queued) {text}")
+        async with self.typing:
+            if not (self.queued and self.term and self.state in ("done", "idle")):
+                return
+            text, self.held = self.queued.pop(0), 0.0
             self.armed = True
-            await self.type_message(text)
-            Bus.changed()
+            try:
+                await self._type_message(text)
+                self.add_log("you", f"(queued) {text}")
+            except web.HTTPConflict as e:
+                self.queued.insert(0, text)
+                self.held = now()
+                log.info("session %s (%s): a queued message waits: %s", self.id, self.label(), e.text)
+        Bus.changed()
+
+    def follow_held(self) -> None:
+        """Interrupted in its terminal, with messages queued: they go once its box is free. Not
+        while it has the prompt Claude gave back, or something typed there since: that is sent
+        first, and they follow its turn."""
+        if not self.held or not self.queued or not self.term or now() - self.held < 1 or self.typing.locked() or self.state not in ("done", "idle"):
+            return
+        box = prompt_box(self.term.lines())
+        if not box or not (holds(box, self.prompt) or self.last_input > self.held):
+            self.held = 0.0
+            asyncio.ensure_future(self.deliver_queued())
 
     def scan(self, procs: dict[int, tuple[int, int, int, str]]) -> None:
         """Called every couple of seconds with the process table."""
@@ -1082,6 +1153,7 @@ class Session:
                 self.seen = False
                 self.add_log("agent", "Stopped writing to the terminal")
                 changed = True
+        self.follow_held()
         self.follow_question_step()
         if changed:
             Bus.changed()
@@ -1202,13 +1274,14 @@ class Session:
         if not keys:
             raise web.HTTPBadRequest(text=f"Unknown action {action!r}.")
         self.armed = True
-        for i, key in enumerate(keys if isinstance(keys, list) else [keys]):
-            if i:
-                await asyncio.sleep(0.15)  # one at a time, as a person presses them
-            await self.term.write(key)
-        if text and (action == "other" or (kind in ("permission", "plan") and action == "deny")):
-            await asyncio.sleep(0.4)
-            await self.term.type_text(text)
+        async with self.typing:  # a queued message must not land in the middle: a denial ends the turn
+            for i, key in enumerate(keys if isinstance(keys, list) else [keys]):
+                if i:
+                    await asyncio.sleep(0.15)  # one at a time, as a person presses them
+                await self.term.write(key)
+            if text and (action == "other" or (kind in ("permission", "plan") and action == "deny")):
+                await asyncio.sleep(0.4)
+                await self.term.type_text(text)
         self.seen = True
         if final:
             need["answered"] = {"action": action, "at": now()}
@@ -1295,11 +1368,30 @@ def question_step(qs: list[dict[str, Any]], dlg: dict[str, Any]) -> int | None:
     return those[0] if len(those) == 1 else None
 
 
+def squash(text: str) -> str:
+    """Without its white space, so where a terminal wrapped it makes no difference."""
+    return re.sub(r"\s+", "", text)
+
+
 def prompt_box(lines: list[str]) -> str:
-    """What is written in Claude's own box, on one line: from the last ❯ to the rule under it."""
-    at = max((i for i, line in enumerate(lines) if line.startswith("❯")), default=len(lines))
-    box = itertools.takewhile(lambda line: not re.match(r"\s*─{10,}", line), lines[at:])
-    return " ".join(" ".join(box).lstrip("❯").split())
+    """What is written in Claude's own box, squashed: between the last two rules, or from the top of
+    a screen too short for all of it."""
+    rules = [i for i, line in enumerate(lines) if re.match(r"\s*─{10,}", line)]
+    if not rules:
+        return ""
+    box = squash("".join(lines[rules[-2] + 1 if len(rules) > 1 else 0:rules[-1]]))
+    return box.removeprefix("❯") if box.startswith("❯") or len(rules) == 1 else ""
+
+
+def holds(box: str, prompt: str) -> bool:
+    """Whether the box has the prompt, or a part of it: a long one shows as [Pasted text #1 +5 lines]."""
+    parts = re.split(r"\[Pastedtext#\d+(?:\+\d+lines)?\]", box)
+    return bool(box) and bool(re.search(".*".join(re.escape(x) for x in parts), squash(prompt), re.S))
+
+
+def plain_prompt(text: str) -> str:
+    """A prompt as it was written: Claude Code puts tags around what was pasted, when it is long."""
+    return re.sub(r'\n</pasted_content id="\w+">\n?', "", re.sub(r'\n*<pasted_content id="\w+">\n', "", text))
 
 
 def answer_summary(need: dict[str, Any], tool: str, ev: dict[str, Any]) -> str:
@@ -4267,7 +4359,10 @@ async def to_remote(request: web.Request, handler):
         data = await file_body(request)
     elif request.can_read_body and request.content_type == "application/json":
         body = same_host(await body_json(request), host)
+    draft = body.pop("draft", "") if body and rest.endswith("/stop") else ""  # the page's prefs are here
     response = await r.request(request.method, rest, query=dict(request.query), body=body, data=data)
+    if draft and response.status == 200:
+        keep_draft(draft, f"{lid}@{host}", json.loads(response.body))
     if rest.endswith("/file/raw") and response.status == 200:  # its headers don't come along
         for k, v in raw_headers(request.query.get("path", ""), request.query.get("download") == "1").items():
             response.headers[k] = v
@@ -4798,7 +4893,7 @@ async def api_session_send(request: web.Request) -> web.Response:
     if not text or not s.term:
         raise web.HTTPBadRequest(text="Nothing to send")
     if s.state == "working" and (s.hooks or body.get("queue")):
-        s.queued.append(text[:4000])
+        s.queued.append(text)
         log.info("session %s (%s): queued a %d-character message", s.id, s.label(), len(text))
         s.add_log("you", f"Queued: {short(text, 200)}")
         Bus.changed()
@@ -4816,25 +4911,50 @@ async def api_session_send(request: web.Request) -> web.Response:
 async def api_session_stop(request: web.Request) -> web.Response:
     """Interrupt the agent's turn, as Esc does in its terminal: a phone has no such key (asked for
     on 2026-12-23). Claude's Interrupt hook then ends the turn; another agent is read off its
-    terminal. What was queued for the turn's end is sent then. `prompt`: the message itself, when
-    Claude had said nothing yet and gave it back (clear_restored), for the page's own box."""
+    terminal. What was queued for the turn's end is sent then. `prompt` and `files`: the message
+    itself, when Claude had said nothing yet and gave it back (take_back), for the page's own line;
+    the body's `draft` is that line's pref, so it is there even if this answer never arrives."""
     s = get_session(request)
+    draft = (await body_json(request)).get("draft") if request.can_read_body else ""
+    if s.stopping:
+        raise web.HTTPConflict(text="It is being stopped already.")
     if s.state != "working" or not s.term or not (s.agent or s.fg_agent):
         raise web.HTTPConflict(text="It isn't working on anything now.")
-    await s.term.write(b"\x1b")
-    if "opencode" in (s.agent, s.fg_agent):  # it asks for a second one
-        await asyncio.sleep(0.3)
+    s.stopping, back = True, {}
+    try:
         await s.term.write(b"\x1b")
-    prompt = ""
-    if s.hooks:
-        for _ in range(30):
-            await asyncio.sleep(0.1)
-            if s.state != "working":
-                await asyncio.sleep(0.25)  # its box is drawn
-                prompt = await s.clear_restored()
-                break
-    log.info("session %s (%s): stopped from the page (%s now)", s.id, s.label(), s.state)
-    return web.json_response({"ok": True, "stopped": s.state != "working", "prompt": prompt})
+        if "opencode" in (s.agent, s.fg_agent):  # it asks for a second one
+            await asyncio.sleep(0.3)
+            await s.term.write(b"\x1b")
+        if s.hooks:
+            for _ in range(30):
+                await asyncio.sleep(0.1)
+                if s.state != "working":
+                    back = await s.take_back()
+                    break
+    finally:
+        s.stopping = False
+    stopped = s.state != "working"
+    if s.hooks and stopped and s.queued:
+        asyncio.ensure_future(s.deliver_queued())
+    log.info("session %s (%s): stopped from the page (%s now%s)", s.id, s.label(), s.state, ", its message given back" if back.get("prompt") else "")
+    keep_draft(draft, s.id, back)
+    return web.json_response({"ok": True, "stopped": stopped, "prompt": "", "files": [], **back})
+
+
+def keep_draft(key: Any, sid: str, back: dict[str, Any]) -> None:
+    """The message a Stop gave back, as the draft of the line it came from, before what it has."""
+    if not isinstance(key, str) or not key.startswith("draft.") or not PREF_KEY.fullmatch(key) or not (back.get("prompt") or back.get("files")):
+        return
+    page = prefs_view()
+    was = page.get(key) if isinstance(page.get(key), dict) else {}
+    page[key] = {"text": "\n".join(x for x in (back.get("prompt"), was.get("text")) if x), "t": round(now()), "sid": sid,
+                 "files": [*(back.get("files") or []), *(was.get("files") or [])]}
+    if len(json.dumps(page)) > PREFS_MAX:
+        return  # the page's answer has it still
+    SETTINGS["page"] = page
+    write_json(STATE / "settings.json", SETTINGS)
+    Bus.changed(save=False)
 
 
 # A file given to a session from the page: a screenshot pasted or dropped on its terminal, or a

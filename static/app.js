@@ -228,11 +228,12 @@ function toast(msg, err = false) {
 // Say that, instead of "Failed to fetch" or nothing.
 const SIGNED_OUT = 'The sign-in in front of mute has expired: reload the page, then try again';
 
-async function api(method, path, body) {
+async function api(method, path, body, keepalive = false) {
   let r;
   try {
     r = await fetch(path, {
       method,
+      keepalive,  // it goes through even when the page is left (64 KB of them at most)
       redirect: 'manual',  // mute never redirects its API: a redirect is the proxy's sign-in
       headers: body === undefined ? {} : { 'Content-Type': body instanceof Blob ? 'application/octet-stream' : 'application/json' },
       body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
@@ -245,7 +246,7 @@ async function api(method, path, body) {
   const type = r.headers.get('content-type') || '';
   if (!r.ok) {
     if ((r.status === 401 || r.status === 403) && type.includes('html')) throw new Error(SIGNED_OUT);  // the proxy's page, not mute's
-    throw new Error(text.replace(/^\d+: /, '') || r.statusText);
+    throw Object.assign(new Error(text.replace(/^\d+: /, '') || r.statusText), { status: r.status });
   }
   return type.includes('json') ? JSON.parse(text) : text;
 }
@@ -1388,7 +1389,7 @@ function projectView(pid, sid = '') {
       <span class="chip ${cls}">${label}</span><span class="muted small">${when}</span>${shaHtml}
       ${b.verdict === 'fail' && /\/actions\/runs\//.test(b.url) ? btn('checklog', 'Log', { pid: p.id, url: b.url }, 'small') : ''}</div>`;
   })() : '';
-  const target = agents.find(s => s.id === tellTo.get(p.id)) || agents.find(s => s.bucket !== 'needs') || agents[0];
+  const target = agents.find(s => s.id === (tellTo.get(p.id) || draftOf(p.id)?.sid)) || agents.find(s => s.bucket !== 'needs') || agents[0];
   // On a phone the line is a bar at the bottom of the page instead (tellForm).
   const bar = target && !wide.matches ? tellForm(target, agents, true, p.id) : '';
   const tell = !target ? `<div class="tell1"><p class="note">No agent is running in this project.</p>${btn('new-session', 'Start Claude here', { project: p.id, agent: 'claude' }, 'small primary')}</div>`
@@ -1462,6 +1463,7 @@ function projectView(pid, sid = '') {
 // meant for Send opened the photo picker (the user's iPhone, the same day).
 const tellTo = new Map();  // project id -> the session picked in its line's menu
 const telling = new Set();  // sessions with a message on its way: a second tap doesn't send it twice
+const stopping = new Set();  // and those with a Stop on its way
 const asking = s => s.state === 'needs' && !!s.need && !['attention', 'error'].includes(s.need.kind);
 function tellForm(target, agents, bar, pid = '') {
   const asks = asking(target), works = target.state === 'working';
@@ -1480,7 +1482,7 @@ function tellForm(target, agents, bar, pid = '') {
   // Every part is always there, hidden or empty: one that came or went would shift the others,
   // and an update would replace the field, its text and the keyboard with it.
   return `${form}
-      <div class="tdoing"${pick || (works && pid) ? '' : ' hidden'}><span class="tpick">${pick}</span><span class="tnow"${works && pid ? '' : ' hidden'}>${btn('stop', STOP_LABEL, { sid: target.id }, 'small stop')}<span>${esc(target.activity || 'Working')}</span></span></div>
+      <div class="tdoing"${pick || (works && pid) ? '' : ' hidden'}><span class="tpick">${pick}</span><span class="tnow"${works && pid ? '' : ' hidden'}>${stopBtn(target.id, 'btn small stop')}<span>${esc(target.activity || 'Working')}</span></span></div>
       ${clip}
       <textarea rows="1" ${field}></textarea>
       ${send}`;
@@ -1489,7 +1491,7 @@ function tellForm(target, agents, bar, pid = '') {
 // Under a terminal on a phone, the keys its keyboard lacks (asked for on 2026-12-23). They go in as
 // typed, and leave the keyboard as it is, up or down. While an agent works, Esc is Stop: the same
 // key, which mute also follows up (api_session_stop).
-const STOP_LABEL = '■ Stop';
+const stopBtn = (sid, cls) => `<button type="button" class="${cls}" data-act="stop" ${attrs({ sid })} title="Stop its turn"${stopping.has(sid) ? ' disabled' : ''}>${stopping.has(sid) ? 'Stopping…' : '■ Stop'}</button>`;
 const TERM_KEYS = { // name -> [label, what it is, what it types (in application cursor mode)]
   esc: ['esc', 'Escape', '\x1b'], tab: ['tab', 'Tab', '\t'], left: ['←', 'Left', '\x1b[D', '\x1bOD'], up: ['↑', 'Up', '\x1b[A', '\x1bOA'],
   down: ['↓', 'Down', '\x1b[B', '\x1bOB'], right: ['→', 'Right', '\x1b[C', '\x1bOC'], enter: ['⏎', 'Enter', '\r'], ctrlc: ['^C', 'Ctrl+C', '\x03'],
@@ -1497,40 +1499,88 @@ const TERM_KEYS = { // name -> [label, what it is, what it types (in application
 function keysRow(s) {
   const stop = s.agent && s.state === 'working';
   return `<div class="tkeys" role="toolbar" aria-label="Keys">${Object.entries(TERM_KEYS).map(([k, [label, name]]) => k === 'esc' && stop
-    ? `<button type="button" class="stop" data-act="stop" ${attrs({ sid: s.id })} title="Stop its turn">${STOP_LABEL}</button>`
+    ? stopBtn(s.id, 'stop')
     : `<button type="button" data-act="term-key" ${attrs({ sid: s.id, k })} aria-label="${name}" title="${name}">${label}</button>`).join('')}</div>`;
 }
-document.addEventListener('mousedown', e => { if (e.target.closest?.('.tkeys, .tdoing')) e.preventDefault(); });
+// Buttons only: the agents' menu is in that row too, and opens on its mousedown.
+document.addEventListener('mousedown', e => { if (e.target.closest?.('.tkeys button, .tdoing button')) e.preventDefault(); });
 
-// What is typed on the line and not sent is kept, by the page it is on (a project or a session): in
-// `drafts` as it is typed, and by the server a moment later, since a phone drops a page it left. A
-// pref each (`draft.<id>`), so two browsers don't undo each other's. It comes back in an empty line,
-// in any browser, for two weeks.
-const drafts = new Map();  // id -> text, not saved yet
+// What is on the line and not sent (its text, the pictures attached, the agent it is for) is kept,
+// by the page it is on (a project or a session): in `drafts` as it is typed, and by the server a
+// moment later, since a phone drops a page it left. A pref each (`draft.<id>`), so two browsers don't
+// undo each other's. It comes back in an empty line, in any browser, for two weeks: only its age or
+// its being sent ends it, since a session not there now may be on its way back (a restart).
+const drafts = new Map();  // id -> { text, sid, files }, until the server has it
+const tooLong = new Set();  // the ids said to be
+const unheard = new Set();  // those whose Stop had no reply: what it gave back comes as their draft
 const draftId = form => form.dataset.pid || form.dataset.sid;
 const draftPref = id => `draft.${id.replace('@', '.')}`;  // a pref's name has no @
-const DRAFT_DAYS = 14;
-function keepDraft(id, text, soon = true) {
-  drafts.set(id, text);
-  clearTimeout(keepDraft.timer);
-  if (soon) keepDraft.timer = setTimeout(saveDrafts, 800); else saveDrafts();
+const DRAFT_DAYS = 14, DRAFT_MAX = 20000;  // characters: every snapshot has the drafts
+const isDraft = d => !!(d?.text?.trim() || d?.files?.length);
+const draftOf = id => { const d = drafts.get(id) ?? pref(draftPref(id)); return isDraft(d) ? d : null; };
+function keepDraft(form, soon = true) {
+  const { sid } = form.dataset;
+  drafts.set(draftId(form), { text: form.elements.text.value, sid, files: attached.get(sid) || [] });
+  clearTimeout(saveDrafts.timer);
+  if (soon) saveDrafts.timer = setTimeout(saveDrafts, 800); else saveDrafts();
 }
-function saveDrafts() {
-  clearTimeout(keepDraft.timer);
-  if (!drafts.size) return;
-  const set = {}, oldest = nowS() - DRAFT_DAYS * 86400;
-  for (const [k, d] of Object.entries(S.prefs || {})) {  // the old ones, and those of what is gone from here
-    const id = k.startsWith('draft.') && k.slice(6);
-    if (id && (!(d?.t > oldest) || !(id.includes('.') || sess(id) || proj(id)))) set[k] = null;
-  }
-  for (const [id, text] of drafts) {
+async function saveDrafts() {
+  clearTimeout(saveDrafts.timer);
+  const set = {}, going = [], oldest = nowS() - DRAFT_DAYS * 86400;
+  for (const [id, d] of drafts) {
+    if (d.stays) continue;  // refused, and not changed since: here until it is sent
     const k = draftPref(id);
-    if (text.trim()) set[k] = { text: text.slice(0, 4000), t: Math.round(nowS()) }; else if (pref(k)) set[k] = null;
+    if (d.text.length <= DRAFT_MAX) tooLong.delete(id);
+    if (d.text.length > DRAFT_MAX) {
+      d.stays = true;
+      if (!tooLong.has(id)) toast('Too long to keep as a draft: send it before you leave the page', true);
+      tooLong.add(id);
+      if (pref(k)) set[k] = null;  // not the start of it, which would come back as if it were all
+    } else if (isDraft(d)) { set[k] = { ...d, t: Math.round(nowS()) }; going.push([id, d]); }
+    else if (pref(k)) { set[k] = null; going.push([id, d]); }
+    else drafts.delete(id);
   }
-  drafts.clear();
   if (!Object.keys(set).length) return;
+  for (const [k, d] of Object.entries(S.prefs || {})) if (k.startsWith('draft.') && !(d?.t > oldest) && !(k in set)) set[k] = null;
   for (const [k, value] of Object.entries(set)) prefWant.set(k, { value, until: Date.now() + 15000 });
-  api('PATCH', '/api/prefs', set).catch(() => {});  // no word of it: the text is still on the line
+  try {
+    await api('PATCH', '/api/prefs', set, JSON.stringify(set).length < 20000);
+    for (const [id, d] of going) if (drafts.get(id) === d) drafts.delete(id);  // else it was typed on meanwhile
+  } catch (e) {
+    // Kept here, and tried again until it gets there: no word of it, the text is still on the line.
+    if (e.status === 400) { for (const [, d] of going) d.stays = true; toast(`Not kept as a draft: ${e.message}`, true); }
+    else { clearTimeout(saveDrafts.timer); saveDrafts.timer = setTimeout(saveDrafts, 5000); }
+  }
+}
+// Once sent, wherever the line is by now: an update may have made it anew, from the draft. What was
+// typed meanwhile stays.
+function lineSent(id, text) {
+  const line = $$('form.tell1 [name=text]').find(el => draftId(el.form) === id);
+  if (text && line?.value.startsWith(text)) { line.value = line.value.slice(text.length).trimStart(); growLine(line); }
+  if (line) keepDraft(line.form, false);
+  else if ((draftOf(id)?.text ?? '') === text) { drafts.set(id, { text: '', files: [] }); saveDrafts(); }
+}
+// A message a Stop took out of the agent's box, back on its line, before what was typed since; when
+// that isn't on screen any more, in its draft (which the server may have made of it already).
+function giveBack(id, sid, { prompt = '', files = [] }) {
+  const line = $$('form.tell1 [name=text]').find(el => draftId(el.form) === id);
+  const add = was => was.startsWith(prompt) ? was : [prompt, was].filter(Boolean).join('\n');
+  const have = attached.get(sid) || [];
+  attached.set(sid, [...files.filter(f => !have.some(x => x.path === f.path)), ...have]);
+  if (!line) {
+    drafts.set(id, { text: add(draftOf(id)?.text || ''), sid, files: attached.get(sid) });
+    saveDrafts();
+    return 'Stopped: your message is kept, on the line it came from';
+  }
+  const was = line.value;
+  if (line.form.dataset.sid !== sid) {  // another agent was picked meanwhile: it was for this one
+    tellTo.set(id, sid);
+    line.form.dataset.sid = sid;
+  }
+  setLine(line, add(was));
+  keepDraft(line.form, false);
+  render();  // its pictures
+  return `Stopped: your message is back below${was && was !== line.value ? ', before what you were writing' : ''}`;
 }
 function setLine(el, text) {
   el.value = el.matches('textarea') ? text : text.replace(/\s*\n\s*/g, ' ');
@@ -1546,10 +1596,20 @@ function growLine(el) {
 }
 function fillLines() {  // after a render, which takes the height off
   for (const el of $$('form.tell1 [name=text]')) {
+    const id = draftId(el.form);
+    if (unheard.has(id) && !drafts.has(id) && draftOf(id)?.text?.endsWith(el.value) && draftOf(id).text !== el.value) {
+      unheard.delete(id);
+      el.value = '';
+      el._draft = false;
+    }
     if (!el._draft) {
       el._draft = true;
-      const id = draftId(el.form), text = drafts.get(id) ?? pref(draftPref(id))?.text;
-      if (text && !el.value) setLine(el, text);
+      const { sid } = el.form.dataset, d = draftOf(id);
+      if (d?.text && !el.value) setLine(el, d.text);
+      if (d?.files?.length && (d.sid || sid) === sid && !attached.get(sid)?.length) {
+        attached.set(sid, d.files);
+        queueMicrotask(render);
+      }
     }
     growLine(el);
   }
@@ -1557,7 +1617,7 @@ function fillLines() {  // after a render, which takes the height off
 document.addEventListener('input', e => {
   if (!e.target.matches?.('form.tell1 [name=text]')) return;
   growLine(e.target);
-  keepDraft(draftId(e.target.form), e.target.value);
+  keepDraft(e.target.form);
 });
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveDrafts(); });
 addEventListener('pagehide', saveDrafts);
@@ -1585,14 +1645,20 @@ async function giveFiles(sid, files) {
   terms.get(sid)?.term?.focus();
 }
 
+function setAttached(sid, files) {
+  attached.set(sid, files);
+  render();
+  const form = $$('form.tell1').find(f => f.dataset.sid === sid && f.elements.text);
+  if (form) keepDraft(form);
+}
+
 // Onto the line that tells an agent what to do next: part of the message once it is sent.
 async function attachFiles(sid, files) {
   for (const file of files) {
     toast(`Attaching ${file.name || 'the file'}…`);
     const r = await act(keepFile(sid, file, false), () => 'Attached: it goes with your message');
     if (!r) return;
-    attached.set(sid, [...(attached.get(sid) || []), { name: file.name || r.name, path: r.path }]);
-    render();
+    setAttached(sid, [...(attached.get(sid) || []), { name: file.name || r.name, path: r.path }]);
   }
 }
 
@@ -2136,6 +2202,7 @@ async function loadLog(pid, force = false) {
       patch(view, projectView(pid, route.sub));
       fillDiffs();
       for (const sel of $$('select[data-value]')) sel.value = sel.dataset.value;
+      fillLines();
     }
   } catch { /* the next update retries */ } finally {
     cur.busy = false;
@@ -3520,12 +3587,20 @@ const ACTIONS = {
   },
   'find': () => { const t = terms.get(activeTerm); if (t?.term) openFind(t); },
   'stop': async d => {
-    const r = await act(api('POST', `/api/sessions/${d.sid}/stop`));
+    // One at a time, and a moment more: a second tap would stop the queued message that follows.
+    if (stopping.has(d.sid)) return;
+    stopping.add(d.sid);
+    render();
+    const form = $$('form.tell1').find(f => f.dataset.sid === d.sid), id = form ? draftId(form) : d.sid;
+    const r = await act(api('POST', `/api/sessions/${d.sid}/stop`, { draft: draftPref(id) }).catch(e => {
+      if (!e.status) unheard.add(id);
+      throw e;
+    }));
+    setTimeout(() => { stopping.delete(d.sid); render(); }, r ? 1000 : 0);
     if (!r) return;
     // Stopped before it said anything: the message comes back, to change and send again.
-    const line = $('form.tell1 [name=text]'), back = r.prompt && line && line.form.dataset.sid === d.sid && !line.value;
-    if (back) { setLine(line, r.prompt); keepDraft(draftId(line.form), r.prompt); }
-    toast(back ? 'Stopped: your message is back below' : r.stopped ? 'Stopped' : 'Asked it to stop');
+    toast(r.prompt || r.files?.length ? giveBack(id, d.sid, r) : r.left ? 'Stopped: your message is back in its box, in the terminal'
+      : r.stopped ? 'Stopped' : 'Asked it to stop');
   },
   'term-key': d => {
     const t = terms.get(d.sid);
@@ -3543,7 +3618,7 @@ const ACTIONS = {
     go(wide.matches ? openHref(s) : `#/inbox/${s.id}`);
   },
   'unqueue': d => act(api('PATCH', `/api/sessions/${d.sid}`, { unqueue: d.text }), 'Taken back'),
-  'detach': d => { attached.set(d.sid, (attached.get(d.sid) || []).filter((_, i) => i !== Number(d.i))); render(); },
+  'detach': d => setAttached(d.sid, (attached.get(d.sid) || []).filter((_, i) => i !== Number(d.i))),
   'changes-scope': d => { changes.get(d.key).scope = d.to; render(); },
   'changes-refresh': d => loadChanges(d.key, changes.get(d.key)?.stamp, true),
   'diff': async d => {
@@ -3621,6 +3696,7 @@ document.addEventListener('change', e => {
     form.dataset.sid = el.value;
     el.dataset.value = el.value;
     if (form.dataset.pid) tellTo.set(form.dataset.pid, el.value);  // the next render keeps it
+    if (draftOf(draftId(form))) keepDraft(form);  // for this one now
     render();  // Stop, Answer and the paperclip are this one's now
   }
 });
@@ -3642,12 +3718,11 @@ document.addEventListener('submit', async e => {
       const r = await act(api('POST', `/api/sessions/${sid}/send`, { text }), x => x.queued ? 'Queued until its turn ends' : 'Sent');
       telling.delete(sid);
       if (!r) break;
-      form.reset();
-      if (form.matches('.tell1')) { growLine(form.elements.text); keepDraft(draftId(form), '', false); }
       if (files.length) {  // one attached meanwhile stays, for the next message
         attached.set(sid, (attached.get(sid) || []).filter(x => !files.includes(x)));
         render();
       }
+      if (form.matches('.tell1')) lineSent(draftId(form), f.text); else form.reset();
       break;
     }
     case 'deny-with':
