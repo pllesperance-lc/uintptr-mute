@@ -45,8 +45,7 @@ def listening():
 def start():
     proc = subprocess.Popen([str(ROOT / "server.py"), "--port", str(PORT), "--state", str(state), "--config", str(cfg),
                              "--log", str(tmp / "mute.log"), "--claude-args", "--setting-sources project,local --permission-mode default --model haiku"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                            env={**os.environ, "MUTE_FAKE_PUSH_LOG": str(tmp / "pushed.log")})
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     for _ in range(120):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/state", timeout=2)
@@ -84,8 +83,7 @@ state = tmp / "state"
 shell_dir = tmp / "shell here"
 shell_dir.mkdir()
 cfg = tmp / "config.toml"
-cfg.write_text(f'[projects]\ndefault_folder = "{tmp}"\n[ntfy]\nsubscribe = []\npush_after_minutes = 600\n'
-               f'push_cmd = "{ROOT}/tests/fake/ntfy_send"\n')
+cfg.write_text(f'[projects]\ndefault_folder = "{tmp}"\n')
 # Inside the repo, which Claude already trusts (see resume_live.py).
 (ROOT / "tests/tmp").mkdir(exist_ok=True)
 claude_dir = os.path.realpath(tempfile.mkdtemp(prefix="restore-", dir=ROOT / "tests/tmp"))

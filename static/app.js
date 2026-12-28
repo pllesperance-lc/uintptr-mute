@@ -2612,7 +2612,7 @@ function noteHref(n) {
 
 // Pushing unread notes to the phone turns off here (asked for on 2026-12-19): the server keeps it
 // (`S.push.on`; PATCH /api/notifications {push}), and the bell is crossed out while it is off.
-// `why` is the config ruling pushes out (push_after_minutes = 0, no push_cmd): then the switch
+// `why` is the config ruling pushes out (push_after_minutes = 0, no push_url): then the switch
 // can't be turned on, and the bell stays as it is.
 const pushOff = () => !!S.push && !S.push.on && !S.push.why;
 

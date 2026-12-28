@@ -64,7 +64,7 @@ class Computer:
                        f"FAKE_SSH_HOME='{self.far}' exec '{FAKE}/ssh' \"$@\"\n")
         ssh.chmod(0o755)
         (self.tmp / "config.toml").write_text(
-            f'[projects]\ndefault_folder = "{self.work}"\n[ntfy]\npush_cmd = ""\n'
+            f'[projects]\ndefault_folder = "{self.work}"\n'
             f'[remote]\nssh = "{ssh}"\ndir = ".mute-far"\nclaude_version = "none"\npython = "managed"\n')
 
     def ubw(self, home=None, installed=True, email=True, raw=False):

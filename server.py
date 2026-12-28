@@ -119,8 +119,8 @@ def load_config() -> dict[str, Any]:
     """~/.config/mute/config.toml, over the defaults (see config.example.toml)."""
     config: dict[str, Any] = {
         "notify": {"waiting_after_minutes": 10},
-        "ntfy": {"subscribe": [], "push_after_minutes": 5, "push_cmd": "ntfy_send",
-                 "push_topic": "", "public_url": "", "quiet_start": "17:00", "quiet_end": "08:00"},
+        "ntfy": {"subscribe": [], "push_after_minutes": 5, "push_url": "", "public_url": "",
+                 "quiet_start": "17:00", "quiet_end": "08:00"},
         "projects": {"default_folder": ""},
         "claude": {"hooks": True},
         "plugins": {},
@@ -1686,6 +1686,12 @@ def push_after() -> float:
         return 0
 
 
+def push_target() -> tuple[str, str] | None:
+    """[ntfy] push_url, a topic's address as in `subscribe`: the server's, and the topic."""
+    m = re.fullmatch(r"(https?://[^\s/?#]+(?:/[^\s/?#]+)*)/([A-Za-z0-9_-]{1,64})/?", str(CONFIG["ntfy"].get("push_url") or "").strip())
+    return (m[1], m[2]) if m else None
+
+
 def push_on() -> bool:
     return SETTINGS.get("push") is not False
 
@@ -1693,22 +1699,46 @@ def push_on() -> bool:
 def push_view() -> dict[str, Any]:
     """What the bell's switch shows: `on` as set from the page, and `why` the config rules
     pushes out whatever it says."""
-    name = str(CONFIG["ntfy"].get("push_cmd") or "")
+    cfg = CONFIG["ntfy"]
     why = ("push_after_minutes = 0 in the config" if push_after() <= 0 else
-           "no push_cmd in the config" if not name else
-           f"{name} not found" if not shutil.which(name) else "")
+           "" if push_target() else
+           "push_url in the config is not a topic's address, such as https://ntfy.sh/my_topic" if cfg.get("push_url") else
+           "push_cmd is no longer used, set push_url in the config" if cfg.get("push_cmd") else
+           "no push_url in the config")
     return {"on": push_on(), "why": why, "after": push_after(),
             "quiet": f"{hhmm(QUIET[0])}–{hhmm(QUIET[1])}" if QUIET else ""}
 
 
+async def push_note(server: str, topic: str, note: dict[str, Any]) -> tuple[str, bool]:
+    """Publish a note to an ntfy topic, tagged "mute" so that ntfy_loop doesn't read it back: what
+    went wrong ("" if nothing did), and whether it may work later."""
+    import aiohttp
+
+    where = f"@{note['host']}" if note.get("host") else ""
+    msg = {"topic": topic, "title": f"🤖 mute{where} · {note['title']}", "message": note["body"] or note["title"], "tags": ["mute"]}
+    if link := note_link(note):
+        msg["click"] = link
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
+            # To the server's root, as JSON: the topic's own address takes the title as a header,
+            # which can't hold an emoji. A redirect followed would become a GET, and a 200.
+            async with http.post(f"{server}/", json=msg, allow_redirects=False) as resp:
+                if resp.status == 200:
+                    return "", False
+                said = (await resp.content.read(2000)).decode(errors="replace")
+                return short(f"{resp.status} {said}", 200), resp.status not in (400, 413)  # those two are about this note
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        return short(str(e) or type(e).__name__, 200), True
+
+
 async def push_loop() -> None:
-    """Send notes nobody has read to ntfy, so they reach the phone when the page isn't open."""
+    """Send notes nobody has read to ntfy, so they reach the phone when the page isn't open. When
+    ntfy can't be reached (no network yet, as a laptop wakes up), they wait for a later round."""
+    wait = again = 0.0
     while True:
         await asyncio.sleep(20)
-        cfg = CONFIG["ntfy"]
-        after = push_after()
-        cmd = shutil.which(str(cfg.get("push_cmd") or ""))
-        if after <= 0 or not cmd or not push_on():
+        after, target = push_after(), push_target()
+        if after <= 0 or not target or not push_on() or now() < again:
             continue
         since = float(SETTINGS.get("push_since") or 0)
         quiet = is_quiet()
@@ -1721,16 +1751,17 @@ async def push_loop() -> None:
                     log.info("note %s: quiet hours, pushed at %s if still unread", note["id"], hhmm(QUIET[1]))
                     Bus.changed()
                 continue
-            args = [cmd] + ([str(cfg["push_topic"])] if cfg.get("push_topic") else [])
-            where = f"@{note['host']}" if note.get("host") else ""
-            args += [note["body"] or note["title"], "-t", f"🤖 mute{where} · {note['title']}", "--tags", "mute"]
-            if link := note_link(note):
-                args += ["-c", link]
-            code, _, err = await run(*args, timeout=30)
+            error, retry = await push_note(*target, note)
+            if retry:
+                wait = min(max(wait * 2, 20), 600)
+                again = now() + wait
+                log.warning("note %s: pushing to ntfy failed (%s); again in %ds", note["id"], error, wait)
+                break
+            wait = 0
             note["pushed"] = now()
-            if code != 0:
-                note["push_error"] = short(err, 200)
-                log.warning("note %s: pushing to ntfy failed (%s): %s", note["id"], code, note["push_error"])
+            if error:
+                note["push_error"] = error
+                log.warning("note %s: ntfy refused it (%s)", note["id"], error)
             else:
                 log.info("note %s: unread for %g min, pushed to ntfy%s", note["id"], after,
                          " after quiet hours" if note.get("held") else "")
@@ -3456,7 +3487,7 @@ def remote_config() -> bytes:
     wait before a waiting note, and the same [claude] hooks (read when mute starts there)."""
     after = float(CONFIG["notify"].get("waiting_after_minutes") or 0)
     return (f"# Written by the mute on {HOST}; changes are lost.\n[notify]\nwaiting_after_minutes = {after}\n"
-            "[ntfy]\npush_after_minutes = 0\npush_cmd = \"\"\n"
+            "[ntfy]\npush_after_minutes = 0\n"
             f"[claude]\nhooks = {'true' if hooks_on() else 'false'}\n").encode()
 
 

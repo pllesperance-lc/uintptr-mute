@@ -79,6 +79,7 @@ Taken as defaults so the build could start; each is easy to revisit in round two
 
 - [x] Bell in the top bar: notes from agents (`mute-notify "msg" -t title -u url`), from mute ("X is waiting on you" after 10 min, CI/review changes), and from ntfy topics you subscribe to (your Slack DMs/mentions via slackntfy), each with its link
 - [x] Unread for 5 minutes → pushed to the phone with `ntfy_send` (tagged `mute`, so mute does not read its own pushes back). Tested with a fake `ntfy_send`; the real one is configured in `~/.config/mute/config.toml`
+- [x] mute pushes to ntfy itself (asked for on 2026-12-28, "so we don't have to shell out"): `push_url`, a topic's address, instead of `push_cmd` and `push_topic`; a push that fails for want of a network is tried again. `tests/push_test.py`, on a stand-in ntfy server
 - [x] `~/.claude/CLAUDE.md`: inside mute, agents notify through `mute-notify` and declare waits with `mute-state`; outside mute nothing changed
 - [x] Snooze per session (10 min, from the inbox or the terminal's answer bar)
 - [x] Pushes link back to mute: `public_url` is `https://mute.uintptr.ca`

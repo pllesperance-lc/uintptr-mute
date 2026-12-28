@@ -115,7 +115,7 @@ def wait_name(page, name, timeout=6000):
 
 tmp = Path(tempfile.mkdtemp(prefix="mute-nm.", dir="/tmp"))
 st, cfg = tmp / "state", tmp / "config.toml"
-cfg.write_text(f'[ntfy]\npush_cmd = ""\n[remote]\nssh = "{ROOT}/tests/fake/ssh"\ndir = ".mute-far"\nclaude_version = "none"\n')
+cfg.write_text(f'[remote]\nssh = "{ROOT}/tests/fake/ssh"\ndir = ".mute-far"\nclaude_version = "none"\n')
 proc = start()
 try:
     s0 = state()

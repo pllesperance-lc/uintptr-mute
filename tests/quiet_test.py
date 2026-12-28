@@ -3,7 +3,7 @@
     python3 tests/quiet_test.py
 
 Runs its own throwaway mute on port 7721 (its own state and config in /tmp; never 1984), with
-the fake ntfy_send (tests/fake/ntfy_send writes to a log: nothing reaches ntfy). Times are this
+a stand-in ntfy server (tests/fake/ntfy_mock.py, on 7731: nothing reaches a real one). Times are this
 computer's local time, chosen around the time the test runs:
 - they are 17:00 to 08:00 unless set; one set alone keeps the other's default; both "" is none;
 - a time that isn't one, or one bound "" without the other, stops mute with a message;
@@ -23,6 +23,8 @@ from pathlib import Path
 PORT = 7721
 os.environ["MUTE_TEST_URL"] = f"http://127.0.0.1:{PORT}"
 from common import ROOT, call  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests/fake"))
+from ntfy_mock import serve  # noqa: E402
 
 fails = 0
 
@@ -47,7 +49,7 @@ def hhmm(minutes):
 
 
 def write_config(quiet):
-    cfg.write_text(f'[ntfy]\npush_after_minutes = 0.01\npush_cmd = "{ROOT}/tests/fake/ntfy_send"\n{quiet}\n')
+    cfg.write_text(f'[ntfy]\npush_after_minutes = 0.01\npush_url = "http://127.0.0.1:7731/phone"\n{quiet}\n')
 
 
 def args():
@@ -57,8 +59,7 @@ def args():
 def start(log="mute.log"):
     global LOG
     LOG = tmp / log
-    proc = subprocess.Popen(args(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                            env={**os.environ, "MUTE_FAKE_PUSH_LOG": str(pushed)})
+    proc = subprocess.Popen(args(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     for _ in range(120):
         if up():
             return proc
@@ -102,6 +103,7 @@ if up():
     sys.exit(f"something already listens on {PORT}")
 tmp = Path(tempfile.mkdtemp(prefix="mute-qt.", dir="/tmp"))
 state, cfg, pushed = tmp / "state", tmp / "config.toml", tmp / "pushed.log"
+serve(7731, pushed)
 LOG = tmp / "refused.log"
 
 

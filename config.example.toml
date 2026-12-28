@@ -15,11 +15,10 @@ waiting_after_minutes = 10
 # Messages mute pushed itself (tagged "mute") are left out.
 subscribe = ["https://ntfy.example.org/my_topic"]
 # Push a bell notification still unread after this many minutes (0 = never; the bell's
-# "Push to my phone" switch turns pushes off and on without a restart),
-# with this command: it is called as  <push_cmd> [push_topic] <message> -t <title> --tags mute [-c <link>]
+# "Push to my phone" switch turns pushes off and on without a restart), to this topic, which
+# your phone's ntfy app follows. mute sends them itself; "" for no pushes.
 push_after_minutes = 5
-push_cmd = "ntfy_send"
-push_topic = ""
+push_url = ""             # "https://ntfy.example.org/my_topic"
 # Quiet hours: nothing is pushed between these times (this computer's local time; past midnight
 # is fine). A note that comes due meanwhile stays in the bell, and is pushed when they end if it
 # is still unread. "17:00", "1700" or 17:00:00; both "" for no quiet hours.

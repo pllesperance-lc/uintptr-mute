@@ -274,8 +274,8 @@ def make_world():
               [("lint", "pass"), ("unit", "pass"), ("migrations", "pass"), ("integration", "pass"), ("e2e", "pending")])
     canned_pr("acme/ledger-docs", "webhook-retries", 85, "Webhook retries and dead letters", [("build", "pass"), ("links", "pass")],
               review="CHANGES_REQUESTED")
-    # push_cmd `true`: the bell's "Push to my phone" switch shows on, and nothing is sent anywhere.
-    (TMP / "config.toml").write_text(f'[projects]\ndefault_folder = "{HOME}"\n[ntfy]\npush_cmd = "true"\n')
+    # A push_url nothing listens on: the bell's "Push to my phone" switch shows on, and nothing is sent anywhere.
+    (TMP / "config.toml").write_text(f'[projects]\ndefault_folder = "{HOME}"\n[ntfy]\npush_url = "http://127.0.0.1:9/phone"\n')
 
 
 # --- talking to it -------------------------------------------------------------------------

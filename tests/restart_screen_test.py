@@ -156,7 +156,7 @@ if up():
 real_claude = "claude" in sys.argv[1:]
 tmp = Path(tempfile.mkdtemp(prefix="mute-rs.", dir="/tmp"))  # short: dtach sockets live in it
 state, cfg = tmp / "state", tmp / "config.toml"
-cfg.write_text('[ntfy]\npush_cmd = ""\n')
+cfg.write_text("")
 (tmp / "probe.py").write_text(PROBE)
 (tmp / "box.py").write_text(BOX)
 sids = []

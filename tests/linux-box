@@ -39,7 +39,6 @@ EOF
 waiting_after_minutes = 0
 [ntfy]
 push_after_minutes = 0
-push_cmd = ""
 [remote]
 ssh = "$dir/ssh"
 dir = ".mute-remote-test"

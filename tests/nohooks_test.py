@@ -87,7 +87,7 @@ tmp = Path(tempfile.mkdtemp(prefix="mute-nh.", dir="/tmp"))  # short: dtach sock
 state, cfg, claude_home, work = tmp / "state", tmp / "config.toml", tmp / "claude", tmp / "work"
 for d in (claude_home / "sessions", claude_home / "projects" / "-work", work):
     d.mkdir(parents=True)
-cfg.write_text(f'[claude]\nhooks = false\n[ntfy]\npush_cmd = ""\n[projects]\ndefault_folder = "{work}"\n')
+cfg.write_text(f'[claude]\nhooks = false\n[projects]\ndefault_folder = "{work}"\n')
 fake = ROOT / "tests" / "fake" / "sessionfile" / "claude"
 # The conversation the restart will look for, started in `work`.
 (claude_home / "projects" / "-work" / f"{CID}.jsonl").write_text(

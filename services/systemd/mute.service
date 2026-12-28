@@ -25,7 +25,7 @@ Restart=always
 RestartSec=10
 
 # The user manager's PATH has no ~/.local/bin, so no uv (the shebang would fail
-# with status 127), ntfy_send or claude. It is also what each new session's shell
+# with status 127) and no claude. It is also what each new session's shell
 # starts from, before its login profile runs.
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # ubw's agent, as the login profile sets it: the user manager's is gcr's, without

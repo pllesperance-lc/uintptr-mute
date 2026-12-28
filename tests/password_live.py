@@ -127,7 +127,6 @@ try:
 waiting_after_minutes = 0
 [ntfy]
 push_after_minutes = 0
-push_cmd = ""
 [remote]
 ssh = "{tmp}/ssh"
 dir = ".mute-pw"

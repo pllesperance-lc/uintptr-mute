@@ -3,12 +3,14 @@
     python3 tests/push_test.py
 
 Runs its own throwaway mute on port 7722 (its own state and config in /tmp; never 1984), with
-the fake ntfy_send (tests/fake/ntfy_send writes to a log: nothing reaches ntfy) and no quiet hours:
+a stand-in ntfy server (tests/fake/ntfy_mock.py, on 7732: nothing reaches a real one) and no quiet hours:
 - on unless turned off; anything but true or false is refused;
 - off: a note that comes due is not pushed; the setting is in settings.json and outlives a restart;
 - on again: a new note is pushed, the one that came while off never is;
-- the config ruling pushes out (push_after_minutes = 0, a push_cmd not found) is what `why` says.
-The push loop runs every 20 s, so this takes a minute or two.
+- a push says which note, from mute, and where a tap goes; ntfy out of reach, answering an error or
+  sending elsewhere, the note waits and is pushed later, once; one that ntfy refuses keeps nobody;
+- the config ruling pushes out (push_after_minutes = 0, no push_url or a bad one) is what `why` says.
+The push loop runs every 20 s, so this takes a few minutes.
 """
 import json
 import os
@@ -20,9 +22,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-PORT = 7722
+PORT, NTFY = 7722, 7732
 os.environ["MUTE_TEST_URL"] = f"http://127.0.0.1:{PORT}"
 from common import ROOT, call  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests/fake"))
+from ntfy_mock import serve  # noqa: E402
 
 fails = 0
 
@@ -41,14 +45,17 @@ def up():
         return False
 
 
-def write_config(push='push_after_minutes = 0.01\npush_cmd = "{fake}"'):
-    cfg.write_text('[ntfy]\n' + push.format(fake=ROOT / "tests/fake/ntfy_send") + '\nquiet_start = ""\nquiet_end = ""\n')
+URL = f"http://127.0.0.1:{NTFY}/phone"
+
+
+def write_config(push=f'push_after_minutes = 0.01\npush_url = "{URL}"\npublic_url = "http://mute.test"'):
+    cfg.write_text(f'[ntfy]\n{push}\nquiet_start = ""\nquiet_end = ""\n')
 
 
 def start():
     proc = subprocess.Popen([str(ROOT / "server.py"), "--port", str(PORT), "--state", str(state), "--config", str(cfg),
                              "--log", str(LOG)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True, env={**os.environ, "MUTE_FAKE_PUSH_LOG": str(pushed)})
+                            start_new_session=True)
     for _ in range(120):
         if up():
             return proc
@@ -98,6 +105,7 @@ if up():
 tmp = Path(tempfile.mkdtemp(prefix="mute-push.", dir="/tmp"))
 state, cfg, pushed, LOG = tmp / "state", tmp / "config.toml", tmp / "pushed.log", tmp / "mute.log"
 
+ntfy = serve(NTFY, pushed)
 write_config()
 proc = start()
 try:
@@ -129,15 +137,48 @@ try:
     got = until(lambda: "back-on" in sent())
     check("on again: a new note is pushed", bool(got), sent())
     check("the one that came while off never is", "while-off" not in sent(), sent())
+    check("the push is the note, from mute, and a tap opens mute", [json.loads(x) for x in sent().splitlines()] == [
+        {"topic": "phone", "title": "🤖 mute · Back on", "message": "back-on body", "tags": ["mute"], "click": "http://mute.test/"}], sent())
+
+    failed = lambda why: LOG.read_text().count(f"pushing to ntfy failed ({why}")  # noqa: E731
+    ntfy.answer = 503
+    call("POST", "/api/notify", {"message": "patient body", "title": "Où ça? 日本 \"é\"", "url": "https://example.com/a?b=c&d=e"})
+    check("ntfy answers an error: the log says so", bool(until(lambda: failed("503 "))), LOG.read_text()[-500:])
+    ntfy.answer = 302
+    check("…sends elsewhere: not taken for a push", bool(until(lambda: failed("302 "))) and "patient" not in sent(), LOG.read_text()[-500:])
+    check("…the note is not called pushed", not any(n["pushed"] for n in call("GET", "/api/state")["notes"] if n["body"] == "patient body"))
+    ntfy.answer = 400
+    call("POST", "/api/notify", {"message": "behind body", "title": "Behind"})
+    check("notes ntfy refuses are said to be", bool(until(lambda: LOG.read_text().count("ntfy refused it (400 ") == 2, 120)), LOG.read_text()[-500:])
+    refused_notes = ntfy.refused
+    ntfy.answer = 200
+    call("POST", "/api/notify", {"message": "after body", "title": "After", "url": "https://example.com/a?b=c&d=e"})
+    check("…keep nobody: the next one is pushed", bool(until(lambda: "after body" in sent())), sent())
+    check("…and are not tried again", ntfy.refused == refused_notes and "patient" not in sent(), sent())
+    check("its own link is where a tap goes", json.loads(sent().splitlines()[-1])["click"] == "https://example.com/a?b=c&d=e", sent())
+
+    ntfy.shutdown()
+    ntfy.server_close()
+    call("POST", "/api/notify", {"message": "offline body", "title": "Où ça? 日本 \"é\""})
+    check("out of reach: the log says so", bool(until(lambda: failed("Cannot connect"))), LOG.read_text()[-500:])
+    ntfy = serve(NTFY, pushed)
+    got = until(lambda: "offline body" in sent())
+    check("…pushed once it is back, its title whole", bool(got) and json.loads(sent().splitlines()[-1])["title"] == "🤖 mute · Où ça? 日本 \"é\"", sent())
+    time.sleep(25)
+    check("…once", sent().count("offline body") == 1, sent())
     stop(proc)
 
-    write_config('push_after_minutes = 0\npush_cmd = "{fake}"')
+    write_config(f'push_after_minutes = 0\npush_url = "{URL}"')
     proc = start()
     check("push_after_minutes = 0: the switch says why", push()["why"] == "push_after_minutes = 0 in the config", push())
     stop(proc)
-    write_config('push_after_minutes = 5\npush_cmd = "no-such-ntfy-send"')
-    proc = start()
-    check("a push_cmd not found: the switch says why", push()["why"] == "no-such-ntfy-send not found", push())
+    for config, why in (("", "no push_url in the config"),
+                        ('push_cmd = "ntfy_send"', "push_cmd is no longer used, set push_url in the config"),
+                        ('push_url = "https://ntfy.example.org"', "push_url in the config is not a topic's address, such as https://ntfy.sh/my_topic")):
+        write_config(config)
+        proc = start()
+        check(f"{config or 'nothing set'}: the switch says why", push()["why"] == why, push())
+        stop(proc)
 finally:
     stop(proc)
 print("ALL OK" if not fails else f"{fails} FAILED")

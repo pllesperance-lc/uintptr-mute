@@ -118,9 +118,7 @@ def here_claude(version):
 
 downloads = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Downloads)
 threading.Thread(target=downloads.serve_forever, daemon=True).start()
-cfg.write_text(f'''[ntfy]
-push_cmd = ""
-[remote]
+cfg.write_text(f'''[remote]
 ssh = "{ROOT}/tests/fake/ssh"
 dir = ".mute-up"
 python = "managed"
