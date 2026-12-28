@@ -60,8 +60,13 @@ def main() -> None:
         proc = await asyncio.create_subprocess_exec("/bin/sh", "-c", process.command or "exec sh", cwd=args.home, env=env,
                                                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.PIPE)
-        await process.redirect(stdin=proc.stdin, stdout=proc.stdout, stderr=proc.stderr)
-        process.exit(await proc.wait())
+        # The end of the output is not sent by itself: the channel could then close before the exit
+        # status is, which ssh takes for a failure (255). It goes with exit(), once all is read.
+        await process.redirect(stdin=proc.stdin, stdout=proc.stdout, stderr=proc.stderr, send_eof=False)
+        status = await proc.wait()
+        await process.stdout.drain()
+        await process.stderr.drain()
+        process.exit(status)
         await process.wait_closed()
 
     async def serve() -> None:
