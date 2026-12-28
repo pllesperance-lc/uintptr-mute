@@ -7,15 +7,16 @@ watch() does and prints what it would draw, as JSON, instead of drawing it. mute
 server starts it while a page shows the VMs and stops it a while after.
 
 It is the VMs plugin's (plugins/vms/plugin.py), which builds its options from the
-[plugins.vms] table of mute's config. vmtop.py is imported from where it is and left as it is. What is used of it is its
-pollers (Api, CatalogLoader, Poller, SensorProber, UtmWatcher), estimate(),
-guest_notes(), mac_note(), every_vm(), read_guest_attributes(), parse_vm() (wrapped, to keep
-the owner label), utm_common.vm_owner() and a few constants: a change there that this does
-not follow is an error on stderr, which the page shows.
+[plugins.vms] table of mute's config. vmtop.py is imported from where it is and left as it is.
+What is used of it is its pollers (Api, CatalogLoader, Poller, GuestReader, UtmWatcher),
+estimate(), guest_notes(), mac_note(), every_vm(), read_guest_attributes(), aggregated() and
+parse_vm() (both wrapped: Extras), utm_common.vm_owner() and a few constants: a change there
+that this does not follow is an error on stderr, which the page shows.
 
 Each VM's owner, which vmtop does not show: a GCE VM's `owner` label (lc_sensor's
 Terraform sets it), a UTM VM's from its name (mac26-arm64-<channel>-<owner>), and for a GCE
 VM without the label, the account that created it, from the project's audit log (Creators).
+Nor does it show a GCE VM's address, and the user your SSH key logs in as (Extras).
 
     vmtop_feed.py --vmtop ~/lc_sensor/test/infrastructure/vms/vmtop.py [-p PROJECT] [-n 10] [-a] [--once]
 
@@ -26,6 +27,7 @@ CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE, GCPVMS_QUOTA_PROJECT), which the plugin 
 from __future__ import annotations
 
 import argparse
+import glob
 import importlib.util
 import json
 import os
@@ -67,16 +69,54 @@ AUDIT_TIMEOUT = 120  # a search that finds nothing reads all 400 days: about 20 
 INSTANCE_ID = re.compile(r"^[0-9]+$")
 
 
-def keep_owner_label(vt: Any) -> None:
-    """vmtop reads each GCE VM's labels but keeps only purpose=sensor-test: keep `owner` too,
-    as vm.owner_label. Poller.poll calls parse_vm by its module's name, so this wraps it there."""
-    parse_vm = vt.parse_vm
+def public_keys(pattern: str) -> set[str]:
+    """The SSH public keys in the files `pattern` matches, as "type material", without comments."""
+    keys = set()
+    for path in glob.glob(os.path.expanduser(pattern)):
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        keys |= {" ".join(line.split()[:2]) for line in lines if len(line.split()) >= 2 and not line.startswith("#")}
+    return keys
 
-    def parse(item: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-        vm = parse_vm(item, *args, **kwargs)
-        vm.owner_label = str((item.get("labels") or {}).get("owner") or "")
-        return vm
-    vt.parse_vm = parse
+
+class Extras:
+    """What the page shows of a GCE VM and vmtop does not keep: its owner label, its external
+    address, and the user one of `keys` logs in as ("" when none does), from its ssh-keys
+    metadata, whose lines are "user:type material comment". Poller.poll calls aggregated and
+    parse_vm by their module's names, so they are wrapped there: the first to ask Google for
+    these fields too, the second to read them."""
+
+    FIELDS = "networkInterfaces(accessConfigs(natIP)),metadata(items(key,value))"
+
+    def __init__(self, vt: Any, keys: set[str]) -> None:
+        self.keys = keys
+        self.of: dict[str, dict[str, str]] = {}  # instance id → owner, ip, ssh_user
+        aggregated, parse_vm = vt.aggregated, vt.parse_vm
+
+        def ask(api: Any, project: str, kind: str, fields: str, *args: Any, **kwargs: Any) -> Any:
+            return aggregated(api, project, kind, f"{fields},{self.FIELDS}" if kind == "instances" else fields,
+                              *args, **kwargs)
+
+        def parse(item: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            vm = parse_vm(item, *args, **kwargs)
+            self.of[vm.instance_id] = self.read(item)
+            return vm
+        vt.aggregated, vt.parse_vm = ask, parse
+
+    def read(self, item: dict[str, Any]) -> dict[str, str]:
+        ip = next((access["natIP"] for interface in item.get("networkInterfaces") or []
+                   for access in interface.get("accessConfigs") or [] if access.get("natIP")), "")
+        metadata = {entry.get("key"): str(entry.get("value") or "")
+                    for entry in (item.get("metadata") or {}).get("items") or []}
+        logins = (line.strip().partition(":") for line in metadata.get("ssh-keys", "").splitlines())
+        return {"owner": str((item.get("labels") or {}).get("owner") or ""),
+                "ip": ip,
+                "ssh_user": next((user for user, _, key in logins if user and " ".join(key.split()[:2]) in self.keys), "")}
+
+    def get(self, vm: Any, what: str) -> str:
+        return self.of.get(vm.instance_id, {}).get(what, "")
 
 
 class Creators:
@@ -86,8 +126,8 @@ class Creators:
     since a search that finds nothing takes about 20 s. A failure is asked again 10 minutes
     later."""
 
-    def __init__(self, gcloud: str, project: str) -> None:
-        self.gcloud, self.project = gcloud, project
+    def __init__(self, gcloud: str, project: str, extras: Extras) -> None:
+        self.gcloud, self.project, self.extras = gcloud, project, extras
         self.found: dict[str, str] = {}  # instance id → account, "" when the log has none
         self.failed: dict[str, tuple[float, str]] = {}  # instance id → (when, why)
         self.wanted: list[str] = []
@@ -104,7 +144,7 @@ class Creators:
         """The VMs of this poll: those without an owner label are looked up."""
         with self.lock:
             self.wanted = [vm.instance_id for vm in vms
-                           if not getattr(vm, "owner_label", "") and INSTANCE_ID.match(vm.instance_id or "")]
+                           if not self.extras.get(vm, "owner") and INSTANCE_ID.match(vm.instance_id or "")]
         self.wake.set()
 
     def due(self) -> list[str]:
@@ -186,9 +226,9 @@ def person(owner: str) -> str:
     return m[1] if m else owner
 
 
-def owner_of(vt: Any, vm: Any, creators: Creators | None) -> tuple[dict[str, str] | None, str]:
+def owner_of(vt: Any, vm: Any, extras: Extras, creators: Creators | None) -> tuple[dict[str, str] | None, str]:
     """({user, full, from: label|name|audit}, or None, and a note when there is none)."""
-    label = getattr(vm, "owner_label", "")
+    label = extras.get(vm, "owner")
     if label:
         return {"user": person(label), "full": label, "from": "label"}, ""
     if vm.utm:
@@ -207,13 +247,13 @@ def series(points: list[tuple[float, float]]) -> list[list[float]]:
     return [[round(t), round(v, 4)] for t, v in sorted(points)]
 
 
-def vm_data(vt: Any, vm: Any, catalog: Any, creators: Creators | None, now: float) -> dict[str, Any]:
+def vm_data(vt: Any, vm: Any, catalog: Any, extras: Extras, creators: Creators | None, now: float) -> dict[str, Any]:
     hourly, complete = None, True
     if catalog is not None and not vm.utm:
         cost = vt.estimate(vm, catalog)
         hourly, complete = cost.hourly, cost.complete
     machine = vm.machine
-    owner, owner_note = owner_of(vt, vm, creators)
+    owner, owner_note = owner_of(vt, vm, extras, creators)
     return {
         "id": vm.instance_id,
         "name": vm.name,
@@ -221,6 +261,7 @@ def vm_data(vt: Any, vm: Any, catalog: Any, creators: Creators | None, now: floa
         "owner_note": owner_note,
         "where": vm.where,
         "utm": vm.utm,
+        "live": vm.live,  # measured where it is (a Mac, lc_guest), not minutes ago by Cloud Monitoring
         "zone": vm.zone,
         "machine_type": vm.machine_type,
         "status": vm.status,
@@ -243,14 +284,14 @@ def vm_data(vt: Any, vm: Any, catalog: Any, creators: Creators | None, now: floa
         "hourly": hourly,
         "complete": complete,
         "notes": vt.guest_notes(vm.guest, now) if vm.running else "",
-        "ip": vm.ip,
-        "ssh_user": vm.ssh_user,
+        "ip": extras.get(vm, "ip"),
+        "ssh_user": extras.get(vm, "ssh_user"),
         "sensor_test": vm.sensor_test,
     }
 
 
 def snapshot(vt: Any, args: argparse.Namespace, vms: list[Any], loader: Any, poller: Any, utm: Any,
-             creators: Creators | None, error: str) -> dict[str, Any]:
+             extras: Extras, creators: Creators | None, error: str) -> dict[str, Any]:
     now = time.time()
     catalog = loader.catalog if loader else None
     macs = utm.macs if utm else []
@@ -261,7 +302,7 @@ def snapshot(vt: Any, args: argparse.Namespace, vms: list[Any], loader: Any, pol
         "all": args.all_states,
         "priced": catalog is not None,
         "graph": {"width": vt.GRAPH_WIDTH, "step": vt.GRAPH_STEP},
-        "vms": [vm_data(vt, vm, catalog, creators, now) for vm in vt.every_vm(vms, utm, args.all_states)],
+        "vms": [vm_data(vt, vm, catalog, extras, creators, now) for vm in vt.every_vm(vms, utm, args.all_states)],
         "notes": [n for n in (loader.status if loader else "", poller.usage_error if poller else "", error) if n],
         "macs": [{"label": m.label, "answered": m.reply is not None, "asked": m.asked, "error": m.error,
                   "note": vt.mac_note(m)} for m in macs],
@@ -282,11 +323,10 @@ def main() -> int:
     p.add_argument("-a", "--all", action="store_true", dest="all_states", help="stopped and suspended VMs too")
     p.add_argument("--no-gcp", action="store_false", dest="gcp")
     p.add_argument("--no-utm", action="store_false", dest="utm")
-    p.add_argument("--no-ssh", action="store_false", dest="ssh")
     p.add_argument("--utm-config", action="append", default=[], metavar="FILE",
                    help="a UTM Mac's service config, once per Mac (default: every Mac utm_client.py knows)")
-    p.add_argument("--ssh-keys", default="", metavar="GLOB",
-                   help="the public keys whose VMs are logged in to for their sensor (default: vmtop's, ~/.ssh/*.pub)")
+    p.add_argument("--ssh-keys", default="~/.ssh/*.pub", metavar="GLOB",
+                   help="your public keys, to tell the user you log in to a VM as (default: %(default)s)")
     p.add_argument("--gcloud", default="", help="the gcloud program (default: found on PATH)")
     p.add_argument("--once", action="store_true", help="one poll, every Mac's first answer included, then exit")
     args = p.parse_args()
@@ -299,18 +339,14 @@ def main() -> int:
     # network too, so the UTM subscriptions are deleted rather than left to expire in a day.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     vt = load_vmtop(path)
-    keep_owner_label(vt)
+    extras = Extras(vt, public_keys(args.ssh_keys))
     args.project = args.project or vt.DEFAULT_PROJECT
     args.interval = args.interval if args.interval > 0 else vt.DEFAULT_INTERVAL
-    if args.ssh_keys:
-        # Poller reads the keys through own_public_keys() and its default pattern.
-        pattern, own_public_keys = os.path.expanduser(args.ssh_keys), vt.own_public_keys
-        vt.own_public_keys = lambda pattern=pattern: own_public_keys(pattern)
     if not args.gcp and not args.utm:
         print("--no-gcp and --no-utm leave nothing to show", file=sys.stderr)
         return 2
 
-    api = loader = poller = prober = utm = creators = None
+    api = loader = poller = guests = utm = creators = None
     if args.gcp:
         gcloud = shutil.which(os.path.expanduser(args.gcloud or "gcloud")) or shutil.which(
             "gcloud", path=os.pathsep.join(os.path.expanduser(d) for d in GCLOUD_PLACES))
@@ -323,16 +359,15 @@ def main() -> int:
         api = vt.Api(gcloud)
         loader = vt.CatalogLoader(api)
         poller = vt.Poller(api, args.project, args.all_states)
-        prober = vt.SensorProber(attributes=lambda zone, name: vt.read_guest_attributes(api, args.project, zone, name),
-                                 ssh=args.ssh)
-        creators = Creators(gcloud, args.project)
+        guests = vt.GuestReader(lambda zone, name: vt.read_guest_attributes(api, args.project, zone, name))
+        creators = Creators(gcloud, args.project, extras)
     stop = threading.Event()
     try:
         if args.utm:
             paths = [os.path.expanduser(f) for f in args.utm_config] or vt.utm_common.service_paths()
             utm = vt.UtmWatcher(paths, args.interval)
-        if prober and not args.once:
-            prober.start()
+        if guests and not args.once:
+            guests.start()
         if creators and not args.once:
             creators.start()
         vms: list[Any] = []
@@ -340,22 +375,22 @@ def main() -> int:
             error = ""
             try:
                 vms = poller.poll() if poller else []
-                if prober:
-                    prober.aim(vms)
+                if guests:
+                    guests.aim(vms)
                 if creators:
                     creators.aim(vms)
             except vt.ApiError as e:
                 error = f"Last poll failed, showing the one before: {e}"
-            if prober:
+            if guests:
                 if args.once:
-                    prober.probe()  # one sample: the sensor's memory, but no CPU, which takes two
+                    guests.read()
                 for vm in vms:
-                    prober.apply(vm)
+                    guests.apply(vm)
             if args.once and utm:
                 utm.wait()
             if args.once and creators:
                 creators.ask_all()
-            emit(snapshot(vt, args, vms, loader, poller, utm, creators, error))
+            emit(snapshot(vt, args, vms, loader, poller, utm, extras, creators, error))
             if args.once or stop.wait(args.interval):
                 return 0
     except KeyboardInterrupt:
@@ -365,8 +400,8 @@ def main() -> int:
     finally:
         if creators:
             creators.close()
-        if prober:
-            prober.close()
+        if guests:
+            guests.close()
         if utm:
             utm.close()
 

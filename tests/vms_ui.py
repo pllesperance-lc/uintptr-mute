@@ -82,6 +82,12 @@ with sync_playwright() as pw:
     check("max not answering note", "is the Mac asleep" in page.inner_text(".vms"))
     check("the table has the whole width: no side panel", side_hidden(page))
     check("no other activity button is on", page.locator('#activity [data-side][aria-pressed="true"]').count() == 1)
+    # Cloud Monitoring is minutes late (4 here): its graphs end on its own newest point, and those of
+    # the VMs measured where they are, on the Macs or by lc_guest, on theirs.
+    ends = page.evaluate("""() => [...document.querySelectorAll('.vtable tr.vm')].flatMap(r => [...r.querySelectorAll('.spark svg')]
+        .map(s => [r.querySelector('.vname').textContent, s.viewBox.baseVal.width - +s.querySelector('.l').getAttribute('d').split('L').pop().split(',')[0]]))""")
+    check("every graph reaches its right edge, a VM's that measures itself or not",
+          len(ends) >= 7 and all(gap < 2 for _, gap in ends), ends)
     check("sparklines drawn", page.locator(".vtable .spark svg").count() >= 7, page.locator(".vtable .spark svg").count())
     check("incomplete price marked +", "+" in page.inner_text(".vtable tfoot"))
     check("tiles", page.locator(".vtile").count() == 4)
@@ -91,9 +97,14 @@ with sync_playwright() as pw:
     page.wait_for_selector(".vmore .vdetail", timeout=3000)
     check("row opens its detail", "#/vms/101" == page.evaluate("location.hash"))
     check("detail has ssh", "alice@203.0.113.10" in page.inner_text(".vmore"))
+    check("detail has the sensor's memory", "96 MiB" in page.inner_text(".vmore"), page.inner_text(".vmore .vgraphs"))
     check("detail has big graphs", page.locator(".vmore .spark.big").count() >= 2)
     check("detail: the owner and its label", "alice owner label alice-1f2e" in page.inner_text(".vmore"), page.inner_text(".vmore .vfacts"))
     page.screenshot(path=f"{OUT}/desk-detail.png")
+    page.locator(".vtable tr.vm", has_text="w2025-x64-bob").click()
+    page.wait_for_function("location.hash === '#/vms/102' && document.querySelector('.vmore')?.innerText.includes('203.0.113.11')", timeout=5000)
+    check("detail: the address alone where none of your keys logs in", "@203.0.113.11" not in page.inner_text(".vmore")
+          and "203.0.113.11" in page.inner_text(".vmore"), page.inner_text(".vmore .vfacts"))
     page.locator(".vtable tr.vm", has_text="u24-arm-spot").click()
     try:  # the audit log's answer can take a poll or two
         page.wait_for_function("location.hash === '#/vms/103' && document.querySelector('.vmore')?.innerText.includes('carol@example.com')", timeout=10000)

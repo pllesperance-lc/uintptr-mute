@@ -21,7 +21,8 @@ from aiohttp import web
 
 HERE = Path(__file__).resolve().parent
 RETRY = 30  # seconds before a feed that died is started again
-# [plugins.vms] keys, and the defaults of the ones vmtop has none for.
+# [plugins.vms] keys, and the defaults of the ones vmtop has none for. `ssh` does nothing any
+# more (vmtop stopped logging in to VMs on 2026-12-25), and is let through for the configs that have it.
 SETTINGS = {"vmtop": "", "project": "", "interval": 0, "all": False, "gcp": True, "utm": True, "ssh": True,
             "ssh_keys": "", "utm_configs": [], "account": "", "credentials": "", "quota_project": "",
             "gcloud": "", "idle_minutes": 5}
@@ -65,7 +66,7 @@ class Feed:
             cmd += ["--interval", str(float(c["interval"]))]
         if c["all"]:
             cmd.append("--all")
-        for key in ("gcp", "utm", "ssh"):
+        for key in ("gcp", "utm"):
             if not c[key]:
                 cmd.append(f"--no-{key}")
         if c["ssh_keys"]:

@@ -34,6 +34,9 @@ vmtop = "$here/fake/vmtop.py"
 interval = 2
 idle_minutes = 1
 gcloud = "$here/fake/bin/gcloud"
+ssh_keys = "$dir/*.pub"
+# Does nothing any more; configs written when it did must still load.
+ssh = false
 [plugins.slack]
 # tests/fake/slackntfy.py: made-up conversations; nothing reaches Slack. A message dropped
 # as a .json file in $dir/slack-inbox arrives live (see that file); Mark read is logged in
@@ -51,6 +54,7 @@ python = "managed"
 # A plugin that does not load: mute must start anyway, and say so in the bell.
 path = "$dir/no-such-plugin"
 EOF
+printf 'ssh-ed25519 ALICEKEY alice@laptop\n' > "$dir/alice.pub"
 mkdir -p "$dir/gh-runs" "$dir/gh-prs" "$dir/slack-inbox" && printf '[fake]\ninbox = "%s"\nmarks = "%s"\n' "$dir/slack-inbox" "$dir/slack-marks.jsonl" > "$dir/slackntfy.toml"
 python3 -I "$here/fake/ntfy_mock.py" 7799 "$dir/pushed.log" &
 mock=$!

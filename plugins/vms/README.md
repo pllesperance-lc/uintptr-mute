@@ -3,7 +3,7 @@
 The test VMs that lc_sensor's `vmtop.py` watches, in Google Cloud and on the UTM Macs, as a page in mute. It shows the same numbers as vmtop, drawn for a browser:
 - a table grouped by Google Cloud and by Mac, with the OS as Platform, Arch and Version ("Windows Server 2025" on x86_64 is Windows / x86_64 / Server 2025);
 - who each VM is for, in its Owner column (below), which vmtop does not show;
-- a one-hour CPU, memory and sensor graph per VM;
+- a one-hour CPU, memory and sensor graph per VM. A VM a sensor is tested on measures itself (lc_sensor's `lc_guest`), and so do the Macs' VMs; the others' graphs come from Cloud Monitoring, a minute or more late;
 - the cost since each VM started, and per hour;
 - vmtop's notes.
 
@@ -40,8 +40,7 @@ all = false                   # also stopped and suspended VMs, which still pay 
 gcp = true                    # the GCP project's VMs
 utm = true                    # the UTM Macs' VMs
 utm_configs = []              # UTM service config files, one per Mac (default: every Mac utm_client.py knows)
-ssh = true                    # SSH to the VMs your keys log in to, for their sensor's CPU and memory
-ssh_keys = ""                 # which public keys are yours (default: vmtop's, ~/.ssh/*.pub)
+ssh_keys = ""                 # which public keys are yours, for the user in a VM's ssh line (default: ~/.ssh/*.pub)
 account = ""                  # gcloud account to use (default: gcloud's active one)
 credentials = ""              # a service account key file for gcloud, instead of the account
 quota_project = ""            # project the price catalog's API quota is charged to (vmtop's GCPVMS_QUOTA_PROJECT)
@@ -51,7 +50,7 @@ idle_minutes = 5              # stop polling this long after the last page looke
 
 `enabled = false` turns it off and keeps the settings. `path = "…"` loads the plugin from another folder.
 
-An unknown key, or a missing `vmtop`, keeps the plugin from loading. mute starts anyway, and the bell says why.
+An unknown key, or a missing `vmtop`, keeps the plugin from loading. mute starts anyway, and the bell says why. `ssh`, from when vmtop logged in to the VMs for their sensor's CPU and memory, is still accepted and does nothing: vmtop reads their guest attributes now, which takes no login.
 
 ## How it runs
 
@@ -69,22 +68,20 @@ Each setting is passed on as vmtop's or gcloud's own:
 - `quota_project` becomes `GCPVMS_QUOTA_PROJECT`;
 - the rest become the feed's command-line options.
 
-SSH logs in the way vmtop does: with your agent and `~/.ssh/config`.
-
 What the feed uses of vmtop:
-- `Api`, `CatalogLoader`, `Poller`, `SensorProber`, `UtmWatcher`;
-- `estimate`, `guest_notes`, `mac_note`, `every_vm`, `read_guest_attributes`, `own_public_keys`;
-- `parse_vm`, which it wraps to keep each VM's `owner` label (vmtop reads the labels but keeps only `purpose`), and `utm_common.vm_owner`;
+- `Api`, `CatalogLoader`, `Poller`, `GuestReader`, `UtmWatcher`;
+- `estimate`, `guest_notes`, `mac_note`, `every_vm`, `read_guest_attributes`, `utm_common.vm_owner`;
+- `aggregated` and `parse_vm`, which it wraps (`Extras`) for what vmtop does not keep of a Google Cloud VM: its `owner` label, its address, and the user one of your keys logs in as. It has Google asked for the last two along with vmtop's own fields;
 - a few constants.
 
-If vmtop renames one of these, the feed stops with an error. The page shows the error, and `state/mute.log` has the traceback.
+If vmtop renames one of these, the feed stops with an error, as on 2026-12-28, when vmtop had replaced `SensorProber`. The page shows the error, and `state/mute.log` has the traceback. The tests don't see it, as they run on the stand-in vmtop: change that one with the feed, and try the feed on the real one with `--once` (below), which only reads. A fix to the feed needs no restart of mute, which starts it anew.
 
 ## Files
 
 - `plugin.py`: the server's part (the feed's life, `GET /api/plugins/vms`).
 - `vmtop_feed.py`: vmtop's pollers, printing JSON. `--once` prints one poll and exits, for trying it by hand:
   ```sh
-  python3 vmtop_feed.py --vmtop ~/lc_sensor/test/infrastructure/vms/vmtop.py --once --no-ssh
+  python3 vmtop_feed.py --vmtop ~/lc_sensor/test/infrastructure/vms/vmtop.py --once
   ```
 - `static/plugin.js`, `static/plugin.css`: the page's part.
 - `../../tests/fake/vmtop.py`: a stand-in vmtop with made-up VMs, which the test server uses, with `../../tests/fake/bin/gcloud` for the audit log.

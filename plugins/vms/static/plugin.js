@@ -90,18 +90,19 @@
   const level = v => v < 0.4 ? 'ok' : v < 0.65 ? 'mid' : v < 0.8 ? 'high' : 'max';
 
   // Every graph of a kind ends on the newest point of any VM, as in vmtop: Cloud Monitoring
-  // lags a minute or more behind, the Macs do not, and the sensors are sampled apart from both.
+  // lags a minute or more behind, the Macs and the VMs that measure themselves (lc_guest) do
+  // not, and the sensors are sampled apart from both.
   function ends(d) {
-    const e = { gce: 0, utm: 0, sensor: 0 };
+    const e = { live: 0, late: 0, sensor: 0 };
     for (const vm of d.vms) {
-      const k = vm.utm ? 'utm' : 'gce';
+      const k = vm.live ? 'live' : 'late';
       for (const [t] of [...vm.cpu, ...vm.mem]) e[k] = Math.max(e[k], t);
       for (const [t] of vm.sensor_cpu) e.sensor = Math.max(e.sensor, t);
     }
     for (const k in e) e[k] ||= d.t;
     return e;
   }
-  const endOf = (vm, e) => vm.utm ? e.utm : e.gce;
+  const endOf = (vm, e) => vm.live ? e.live : e.late;
 
   // The last hour, a point a minute, broken where points are missing. `big` draws it larger,
   // with its time axis.
@@ -350,7 +351,7 @@
     const big = { w: 260, h: 56, big: true };
     const graphs = vm.running ? `<div class="vgraphs">
         <div><h3>CPU</h3>${spark(vm.cpu, endOf(vm, e), 'CPU', big)}</div>
-        <div><h3>Memory${vm.pressure ? ` <span class="vtag warn">${esc(vm.pressure)} pressure</span>` : ''}</h3>${vm.mem.length ? spark(vm.mem, endOf(vm, e), 'Memory', big) : '<p class="muted small">Not measured: memory needs a Linux E2 VM or the Ops Agent.</p>'}</div>
+        <div><h3>Memory${vm.pressure ? ` <span class="vtag warn">${esc(vm.pressure)} pressure</span>` : ''}</h3>${vm.mem.length ? spark(vm.mem, endOf(vm, e), 'Memory', big) : '<p class="muted small">Not measured: memory needs lc_guest, a Linux E2 VM or the Ops Agent.</p>'}</div>
         ${vm.sensor_cpu.length || vm.sensor_rss != null ? `<div><h3>Sensor${vm.sensor_rss != null ? ` <span class="muted">${mib(vm.sensor_rss)}</span>` : ''}</h3>${spark(vm.sensor_cpu, e.sensor, 'Sensor CPU', { ...big, cores: true })}</div>` : ''}
       </div>` : '';
     const spent = spentBy(vm);
