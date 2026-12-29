@@ -463,6 +463,10 @@ function multiForm(s, n, cls) {
     <button class="btn primary">${qs.length > 1 ? 'Next' : 'Submit'}</button></form>`;
 }
 
+// Whether "always" can be answered. opencode says what it would cover (n.always, "git *"), nothing
+// for some requests; Claude's prompt has it or not, which the server reads off the terminal.
+const hasAlways = n => !n.request || !!n.always?.length;
+
 function needSummary(s) {
   const n = s.need || {};
   if (n.kind === 'permission') {
@@ -713,9 +717,10 @@ function decisionView(s, compact = false) {
     case 'permission': {
       const i = n.input || {};
       const what = i.command ?? i.file_path ?? i.url ?? (Object.keys(i).length ? JSON.stringify(i, null, 1) : '');
-      body = `${i.description ? `<p>${esc(i.description)}</p>` : ''}${what ? `<pre class="code">${esc(what)}</pre>` : ''}`;
+      body = `${i.description ? `<p>${esc(i.description)}</p>` : ''}${what ? `<pre class="code">${esc(what)}</pre>` : ''}${
+        n.always?.length ? `<p class="note">Always allow covers ${n.always.map(x => `<code>${esc(x)}</code>`).join(', ')}, from now on.</p>` : ''}`;
       actions = btn('answer', 'Allow', { sid: s.id, action: 'allow' }, 'primary', 'A')
-        + btn('answer', 'Always allow', { sid: s.id, action: 'always' }, '', '⇧A')
+        + (hasAlways(n) ? btn('answer', 'Always allow', { sid: s.id, action: 'always' }, '', '⇧A') : '')
         + btn('answer', 'Deny', { sid: s.id, action: 'deny' }, '', 'D');
       tell = wordsForm(s, 'deny-with', 'Or deny and tell it what to do instead', 'e.g. use make clean instead');
       break;
@@ -735,7 +740,7 @@ function decisionView(s, compact = false) {
         body = `${where}<div class="options">${(q?.options || []).map((o, j) => `<button type="button" class="option" data-act="answer" ${attrs({ sid: s.id, action: 'option', index: j, step: i })}>
           <kbd>${j + 1}</kbd><span><b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ''}</span></button>`).join('')}</div>`;
         actions = btn('answer', 'Dismiss', { sid: s.id, action: 'deny' }, '', 'D');
-        tell = wordsForm(s, 'other', 'Or answer in your own words', 'Type an answer', i);
+        if (q?.custom !== false) tell = wordsForm(s, 'other', q?.options?.length ? 'Or answer in your own words' : 'Answer in your own words', 'Type an answer', i);
       }
       break;
     }
@@ -2262,7 +2267,7 @@ function termPane(s, embedded = false) {
     const n = s.need || {};
     let buttons = '';
     if (n.kind === 'permission') {
-      buttons = btn('answer', 'Allow', { sid: s.id, action: 'allow' }, 'primary') + btn('answer', 'Always', { sid: s.id, action: 'always' })
+      buttons = btn('answer', 'Allow', { sid: s.id, action: 'allow' }, 'primary') + (hasAlways(n) ? btn('answer', 'Always', { sid: s.id, action: 'always' }) : '')
         + btn('answer', 'Deny', { sid: s.id, action: 'deny' });
     } else if (n.kind === 'question') {
       const { i, q, review } = qNow(n);
@@ -2273,7 +2278,8 @@ function termPane(s, embedded = false) {
       buttons = btn('answer', 'Approve', { sid: s.id, action: 'allow' }, 'primary') + btn('answer', 'Keep planning', { sid: s.id, action: 'deny' });
     }
     const sub = n.kind === 'question' ? [qStepLabel(n), needSummary(s)].filter(Boolean).join(' · ') : needSummary(s);
-    bar = `<div class="abar"><div class="q"><b>${esc(needTitle(n))}</b><div>${esc(sub)}</div></div>${buttons}
+    const always = n.always?.length ? `<div>Always: ${esc(n.always.join(', '))}</div>` : '';
+    bar = `<div class="abar"><div class="q"><b>${esc(needTitle(n))}</b><div>${esc(sub)}</div>${always}</div>${buttons}
       ${btn('snooze', 'Snooze', { sid: s.id, minutes: 10 }, 'ghost')}${btn('next', 'Next', {}, 'ghost')}</div>`;
   }  // a finished turn shows no bar: the terminal shows it (the user asked, 2026-12-15)
   const queued = s.queued?.length ? `<div class="qbar">${queuedRows(s)}</div>` : '';
@@ -3004,7 +3010,7 @@ function newSessionDialog(opts = {}) {
       <option value="">New conversation</option><option disabled>Looking for earlier ones…</option></select>
       <small data-convo-info>Or carry on an earlier Claude conversation, in the folder it started in.</small></label>
     <label class="field"><span data-prompt-label>First prompt</span><textarea name="prompt" rows="4" placeholder="optional: what the agent should do">${esc(opts.prompt || '')}</textarea>
-      <small>Claude sessions report what they do to mute through hooks (claude --settings …).</small></label>
+      <small>Claude tells mute what it does through hooks (claude --settings …), opencode through a plugin mute lends it. Neither changes your own settings.</small></label>
     <p class="lerr" data-error hidden></p>
     <div class="buttons"><button class="btn" type="button" data-act="close-dialog">Cancel</button><button class="btn primary">Start</button></div></form>`);
   const $f = name => dlg.querySelector(`[name=${name}]`);
@@ -3438,8 +3444,20 @@ function helpDialog() {
 
 // ---------------------------------------------------------------- actions
 
+// opencode can have several requests waiting: the next one shows the moment one is answered, under
+// the finger that answered it. So an answer names the request it is for, and a second tap within
+// the time of a double one doesn't answer the next.
+const DOUBLE_MS = 700;
+let answeredLast = null;  // { sid, request, t }
+
 async function answer(sid, action, index, text, step, extra = {}) {
   const body = { action, ...extra };
+  const request = sess(sid)?.need?.request;
+  if (request) {
+    if (answeredLast?.sid === sid && answeredLast.request !== request && Date.now() - answeredLast.t < DOUBLE_MS) return;
+    answeredLast = { sid, request, t: Date.now() };
+    body.request = request;
+  }
   if (index !== undefined && index !== '') body.index = Number(index);
   if (text) body.text = text;
   if (step !== undefined && step !== null && step !== '') body.step = Number(step);
@@ -4238,7 +4256,7 @@ document.addEventListener('keydown', e => {
   if (cur.bucket === 'needs') {
     const n = cur.need || {};
     if (k === 'a' && (n.kind === 'permission' || n.kind === 'plan')) { answer(cur.id, 'allow'); return done(); }
-    if (k === 'A' && n.kind === 'permission') { answer(cur.id, 'always'); return done(); }
+    if (k === 'A' && n.kind === 'permission' && hasAlways(n)) { answer(cur.id, 'always'); return done(); }
     if (k === 'd') { answer(cur.id, 'deny'); return done(); }
     if (k === 'a' && n.kind === 'question' && qNow(n).review) { answer(cur.id, 'submit', undefined, undefined, qNow(n).i); return done(); }
     if (/^[1-9]$/.test(k) && n.kind === 'question') {

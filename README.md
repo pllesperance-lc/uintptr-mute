@@ -1,6 +1,6 @@
 # mute
 
-An IDE for LLM sessions. mute runs many Claude Code, opencode and Codex sessions at once, in one browser page laid out like VS Code or Zed: your projects and their sessions in an Explorer on the left, the session you picked in the middle, and a status bar that counts what needs you.
+An IDE for LLM sessions. mute runs many Claude Code and opencode sessions at once, in one browser page laid out like VS Code or Zed: your projects and their sessions in an Explorer on the left, the session you picked in the middle, and a status bar that counts what needs you.
 
 ![The projects overview: the Explorer on the left, with projects, sub-projects and their sessions, each with a terminal icon (a shell) or a sparkle (Claude) in its state's colour; the projects' cards on the right, with their pull requests; the status bar counting what needs you](docs/projects.png)
 
@@ -8,7 +8,7 @@ An IDE for LLM sessions. mute runs many Claude Code, opencode and Codex sessions
 - **Answer from the page.** Allow, deny or pick an answer in the Inbox, with what the agent said before asking.
 - **Review from the page.** What a session changed, file by file, with the diffs, on a phone too.
 - **Projects follow their pull request**: its status, its checks, the branch's latest build. A change can wake the agent.
-- **Sessions last.** They are real terminals, and they outlive the browser, the server and a reboot, with Claude resumed in its conversation.
+- **Sessions last.** They are real terminals, and they outlive the browser, the server and a reboot, with Claude and opencode back in their conversations.
 - **Other computers**, over SSH, in the same page. Nothing to install there.
 - **A bell** for notes from agents, CI and ntfy. What you leave unread goes to your phone.
 
@@ -22,7 +22,7 @@ An IDE for LLM sessions. mute runs many Claude Code, opencode and Codex sessions
 
 Then open http://127.0.0.1:1984. `./server.py --address 0.0.0.0 --allow 10.0.0.2` lets another machine in, and `services/install.py` runs mute as a service (launchd or systemd). Settings go in `~/.config/mute/config.toml`: see `config.example.toml`.
 
-Claude Code reports to mute through its hooks, which load only in mute's sessions: nothing is installed globally. opencode and Codex are read from the terminal.
+Claude Code reports to mute through its hooks, and opencode (2.x) through a plugin of mute's. Both load only in mute's sessions: nothing is installed globally. Any other program runs as in a terminal; Codex would be read from it, which nobody has tried yet.
 
 ## A tour
 

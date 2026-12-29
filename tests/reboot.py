@@ -52,6 +52,7 @@ class Computer:
         self.home, self.far, self.state, self.work = (self.tmp / d for d in ("home", "far", "state", "work"))
         self.work.mkdir()
         self.proc = None
+        self.env = {}  # more of its environment
         for h in (self.home, self.far):
             (h / ".local/bin").mkdir(parents=True)
             (h / ".ubw").mkdir()
@@ -95,7 +96,7 @@ class Computer:
         cache = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, check=True).stdout.strip()
         python = subprocess.run([uv, "python", "dir"], capture_output=True, text=True, check=True).stdout.strip()
         env = {"HOME": str(self.home), "PATH": f"{self.home}/.local/bin:/usr/local/bin:/usr/bin:/bin", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
-               "USER": os.environ.get("USER", ""), "UV_CACHE_DIR": cache, "UV_PYTHON_INSTALL_DIR": python}
+               "USER": os.environ.get("USER", ""), "UV_CACHE_DIR": cache, "UV_PYTHON_INSTALL_DIR": python, **self.env}
         self.proc = subprocess.Popen([uv, "run", "--quiet", "--script", str(ROOT / "server.py"), "--port", str(PORT), "--state", str(self.state),
                                       "--config", str(self.tmp / "config.toml"), "--log", str(self.tmp / "mute.log")],
                                      stdout=subprocess.DEVNULL, stderr=(self.tmp / "stderr").open("a"), start_new_session=True, env=env)
@@ -160,7 +161,7 @@ def sessions():
     return {s["name"]: s for s in state()["sessions"]}
 
 
-def give(sid, text):
+def give(sid, text, enter=True):
     """Typed in the session's terminal, as the page does: over its socket, with Enter."""
     import asyncio
 
@@ -168,6 +169,6 @@ def give(sid, text):
 
     async def go():
         async with aiohttp.ClientSession() as h, h.ws_connect(f"{os.environ['MUTE_TEST_URL']}/ws/term/{sid}?sizes=1") as ws:
-            await ws.send_bytes(text.encode() + b"\r")
+            await ws.send_bytes(text.encode() + (b"\r" if enter else b""))
             await asyncio.sleep(0.3)
     asyncio.run(go())

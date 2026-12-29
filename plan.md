@@ -46,7 +46,7 @@ Taken as defaults so the build could start; each is easy to revisit in round two
 - [x] Fallback from the terminal itself: bell and OSC 9/777 notifications → needs you; output after you typed → working; quiet 8 s → your turn. Tested with a real opencode 1.18.35: its start-up screen and xterm.js answering its queries do not count as work, a typed prompt does
 - [x] "Waiting on external": a small command the agent calls to declare it (`mute-state waiting "CI on #482"`), plus drag-and-drop by hand. Also automatic when a turn ends with a scheduled wakeup pending (background tasks did too until 2026-12-17: the user asked for those to end as finished, without "1 background task(s) running" after the name). Agents learn about it from `~/.claude/CLAUDE.md` (mute-only paragraph)
 - [ ] Codex: **blocked**, Codex is not installed here. Until then it gets the terminal fallback (it is launched as `codex '<prompt>'`)
-- [ ] opencode hooks: launch verified (`opencode --prompt`); it runs on the terminal fallback for now. Wiring it properly = a plugin loaded through `OPENCODE_CONFIG_DIR` (mute-only, like Claude's `--settings`) that turns its events (session.idle, permission asked, question) into `/api/hook` calls. Not built: Claude first
+- [x] opencode 2.x reports through a plugin of mute's in its terminal, `bin/opencode-mute`, loaded in mute's sessions only (`OPENCODE_CLI_CONFIG_CONTENT`): states, last words, permissions and questions answered from the page, Stop, messages, its conversation resumed after a restart, on other computers too (asked for on 2026-12-29, before publishing). Tested with a real opencode 2.6.4 and a stand-in model.
 
 ## 4. Acting without the terminal
 
@@ -96,7 +96,8 @@ Taken as defaults so the build could start; each is easy to revisit in round two
 - [ ] **Now**: try it for real, moving from webterm to mute for a day, with webterm as the fallback; note what gets in the way
 - [x] Server settings are command-line arguments (`--address`, `--port`, `--allow`, `--hosts`, `--token`/`--token-file`, `--config`, `--state`, `--gh-poll`) instead of `MUTE_*` variables
 - [x] Reach it from anywhere: `https://mute.uintptr.ca` (`public_url` in the config, so pushes link back)
-- [ ] opencode plugin (section 3), Codex once installed
+- [x] opencode plugin (section 3), 2026-12-29
+- [ ] Codex once installed
 - [x] Default port 1984 (was 7700)
 - [x] Folder suggestions in the Folder fields, from `[projects] folders` in the config (globs allowed); replaced on 2026-12-16 by:
 - [x] The Folder fields complete as they are typed, like the shell's Tab, on whichever computer the field is for, and the config's list is gone (asked for on 2026-12-16)

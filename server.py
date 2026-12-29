@@ -123,6 +123,7 @@ def load_config() -> dict[str, Any]:
                  "quiet_start": "17:00", "quiet_end": "08:00"},
         "projects": {"default_folder": ""},
         "claude": {"hooks": True},
+        "opencode": {"plugin": True},
         "plugins": {},
     }
     try:
@@ -421,7 +422,7 @@ class Term:
         for m in OSC.finditer(buf):
             code, payload = m.group(1), m.group(2).decode("utf-8", "replace")
             if code in (b"0", b"2"):
-                self.s.title = payload.strip()[:256]
+                self.s.title = payload.strip().removeprefix("OC | ")[:256]  # opencode's, before each title
             elif code == b"9" and not payload.startswith("4;"):  # 9;4 is a progress bar
                 self.s.on_signal(payload)
             elif code == b"777" and payload.startswith("notify;"):
@@ -664,7 +665,7 @@ class Session:
         self.full: bool = meta.get("full", False)  # opens full screen on wide screens (its Full screen button)
         self.agent: str = meta.get("agent", "")        # the agent reporting through hooks
         self.hooks: bool = meta.get("hooks", False)    # hook events are arriving
-        self.claude_id: str = meta.get("claude_id", "")
+        self.claude_id: str = meta.get("claude_id", "")  # its conversation (opencode's too: ses_…)
         self.transcript: str = meta.get("transcript", "")
         # idle (nothing asked yet) | working | needs (blocked on the person) | done (turn over)
         self.state: str = meta.get("state", "idle")
@@ -690,6 +691,12 @@ class Session:
         self.stopping = False  # by the page's Stop
         self.typing = asyncio.Lock()  # what mute types is one thing at a time
         self.answering = False  # an answer from the page is on its way
+        # For mute's plugin in opencode (bin/opencode-mute): what it is asked to do, the request it
+        # has open for that, when it last had one, and what waits for its word that it is done.
+        self.asked: list[dict[str, Any]] = []
+        self.asking: asyncio.Future[bool] | None = None
+        self.asked_at = 0.0
+        self.done: dict[str, asyncio.Future[str]] = {}
         self.queued: list[str] = meta.get("queued", [])
         self.todos: list[dict[str, Any]] = meta.get("todos", [])
         self.notified: float = meta.get("notified", 0)
@@ -811,6 +818,7 @@ class Session:
                                         '    *" --settings "*) command claude "$@" ;;\n'
                                         f'    *) command claude {settings}$MUTE_CLAUDE_ARGS "$@" ;;\n'
                                         '  esac\n}')
+        env.update(opencode_env(env))
         # The shell writes its pid before it starts, so the foreground program can be found.
         # (Through bash itself when it is the shell: dash drops the exported function.) On
         # another computer bash reads mute's rcfile, which puts mute's PATH back after the profile.
@@ -866,6 +874,12 @@ class Session:
         # Killing the `dtach -n` master closes the shell's pty, which hangs up everything in it.
         log.info("session %s (%s): closing it", self.id, self.label())
         self.closing = True
+        if self.has_plugin() and self.state in ("working", "needs"):
+            # Its turn runs in opencode's own server, which would carry on with nobody watching.
+            try:
+                await self.ask_plugin("interrupt", 3)
+            except web.HTTPException as e:
+                log.info("session %s (%s): its turn may go on: %s", self.id, self.label(), e.text)
         master = rf"dtach -n [^ ]*/{self.id}\.sock "
         if shutil.which("pkill"):
             await run("pkill", "-TERM", "-f", master)
@@ -952,6 +966,15 @@ class Session:
         cid = str(ev.get("session_id") or "")
         log.debug("session %s: hook %s%s (claude %s)", self.id, name,
                   f" {ev['tool_name']}" if ev.get("tool_name") else "", cid[:8])
+        agent = "opencode" if ev.get("mute_agent") == "opencode" else "claude"
+        if self.hooks and self.agent and agent != self.agent and self.fg == self.agent:
+            return  # one started from inside the other
+        if self.hooks and agent != self.agent:  # the other one was killed: it said nothing
+            self.hooks, self.claude_id = False, ""
+        if agent == "opencode":
+            self.on_opencode(name, cid, ev)
+            Bus.changed()
+            return
         # A second Claude started from inside this one (claude -p in a Bash call) reports
         # here too, through the inherited environment: keep to the first.
         if self.hooks and self.claude_id and cid and cid != self.claude_id and name != "SessionStart":
@@ -1067,6 +1090,180 @@ class Session:
                 self.end_agent(f"Claude exited ({ev.get('reason') or 'other'})")
         Bus.changed()
 
+    def on_opencode(self, name: str, cid: str, ev: dict[str, Any]) -> None:
+        """What mute's plugin in opencode says of the conversation on its screen. Its requests have
+        an id, and are answered by it (answer_request), not with keys."""
+        if name == "CommandDone":
+            if (f := self.done.get(str(ev.get("id")))) and not f.done():
+                f.set_result(str(ev.get("error") or ""))
+            return
+        if name == "SessionEnd":
+            if self.hooks:
+                self.end_agent("opencode exited")
+            return
+        started = not self.hooks
+        self.hooks, self.agent, self.claude_id, self.transcript = True, "opencode", cid, ""
+        if cid:
+            self.resume = ""
+        if ev.get("cwd"):
+            self.cwd = str(ev["cwd"])
+        tool, inp = str(ev.get("tool_name") or ""), ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+        said = str(ev.get("last_assistant_message") or "")
+        ask = {"request": str(ev.get("request") or ""), "in": str(ev.get("in") or cid), "why": str(ev.get("said") or "")[-2000:]}
+        waits = self.need is not None and bool(self.need.get("request"))
+        match name:
+            case "SessionStart":
+                if started and ev.get("source") == "startup":
+                    if self.log and self.log[-1]["text"].startswith("opencode started ("):
+                        self.log.pop()  # the scan saw it first
+                    self.add_log("agent", "opencode started")
+                self.activity, self.subagents = "", 0
+                # Another conversation on its screen. The one mute knew, after a restart of mute's
+                # or opencode's own, keeps what is known of it: the plugin says what changed.
+                if self.state != "idle":
+                    self.set_state("idle")
+            case "UserPromptSubmit":
+                self.pin, self.seen, self.held, self.interrupted = None, True, 0.0, False
+                self.prompt = str(ev.get("prompt") or "")
+                self.last_prompt = short(self.prompt, 500)
+                self.add_log("you", self.last_prompt)
+                if not waits:  # said to it while it waits for an answer: it still does
+                    self.activity = "Thinking"
+                    self.set_state("working")
+            case "Working":
+                if self.state != "working" and not waits:
+                    self.pin, self.activity = None, "Thinking"
+                    self.set_state("working")
+            case "PreToolUse":
+                # Not a background subagent's, still at work after the turn ended.
+                if not waits and not (ev.get("agent_id") and self.state in ("done", "idle")):
+                    self.set_state("working")
+                    self.activity = describe_tool(tool, inp)
+            case "PermissionRequest":
+                self.set_need("permission", permission_title(tool, inp), tool=tool, input=inp, message=str(ev.get("message") or ""),
+                              always=[str(x) for x in ev.get("always") or []], **ask)
+            case "Question":
+                qs = [q for q in ev.get("questions") or [] if isinstance(q, dict)]
+                self.set_need("question", str((qs or [{}])[0].get("question") or "It has a question"), questions=qs, step=0,
+                              review=[], answers={}, **ask)
+            case "Elicitation":
+                self.set_need("elicitation", str(ev.get("message") or "It asks for something"), url=ev.get("url"), **ask)
+            case "Answered":
+                if waits and self.need and self.need["request"] == ask["request"]:
+                    if not self.need.get("answered"):  # in the terminal: from the page it is logged already
+                        self.add_log("you", opencode_answer(self.need, ev))
+                    self.set_state("working" if ev.get("busy") else "done")
+            case "Stop":
+                self.last_message, self.activity = said, ""
+                self.set_state("done")
+                self.seen = False
+                self.add_log("agent", next((ln for ln in said.splitlines() if ln.strip()), "Turn finished"))
+                if self.queued:
+                    asyncio.ensure_future(self.deliver_queued())
+            case "StopFailure":
+                self.set_need("error", f"The turn failed: {ev.get('error') or 'unknown error'}", detail=said)
+            case "Interrupt":
+                self.activity = ""
+                if not (self.log and self.log[-1]["text"] in ("Denied it", "Dismissed the question")):  # which ends its turn
+                    self.add_log(*(("you", "Interrupted it") if ev.get("reason") == "user" else ("agent", "Its turn was cut off")))
+                self.set_state("done")
+                self.seen = ev.get("reason") == "user"
+                self.held = 0.0 if self.stopping else now()  # what is queued goes (follow_held)
+
+    # -- asking mute's plugin in opencode
+
+    def has_plugin(self) -> bool:
+        """Whether opencode's plugin is there to be asked, with a conversation on its screen."""
+        return self.hooks and self.agent == "opencode" and bool(self.claude_id) and (self.asking is not None or now() - self.asked_at < 3)
+
+    async def commands(self) -> list[dict[str, Any]]:
+        """What the plugin is asked to do, as soon as there is something, or nothing after a while."""
+        self.wake_plugin(False)  # a plugin started anew: the request the old one had open is dead
+        if not self.asked:
+            self.asking = mine = asyncio.get_running_loop().create_future()
+            await asyncio.wait({mine}, timeout=25)
+            if mine.done() and not mine.result():
+                return []
+            self.asking = None
+        self.asked_at = now()
+        asked, self.asked = self.asked, []
+        return asked
+
+    def wake_plugin(self, go: bool) -> None:
+        """End the request the plugin has open: with what it is asked (go), or with nothing."""
+        if self.asking and not self.asking.done():
+            self.asking.set_result(go)
+        if not go:
+            self.asking = None
+
+    async def ask_plugin(self, op: str, wait: float = 10, **what: Any) -> None:
+        """Have the plugin do something; 409 with the reason when it can't."""
+        if not self.has_plugin():
+            raise web.HTTPConflict(text="opencode is out of reach just now: use its terminal.")
+        i = os.urandom(6).hex()
+        self.done[i] = asyncio.get_running_loop().create_future()
+        ask = {"id": i, "op": op, "session": self.claude_id, **what}
+        self.asked.append(ask)
+        self.wake_plugin(True)
+        try:
+            error = await asyncio.wait_for(self.done[i], wait)
+        except asyncio.TimeoutError:
+            if ask in self.asked:
+                self.asked.remove(ask)  # never fetched: it must not be done later
+            raise web.HTTPConflict(text="opencode did not answer: look at its terminal.")
+        finally:
+            self.done.pop(i, None)
+        if error:
+            raise web.HTTPConflict(text=f"opencode refused: {error}")
+
+    async def answer_request(self, need: dict[str, Any], action: str, index: int | None, text: str,
+                             step: int | None, indices: list[int] | None) -> str:
+        """Answer a permission or a form of opencode's, by its id. It asks its questions in one
+        form, sent whole: they are gathered here one by one, then reviewed, as Claude's are."""
+        kind, text = need["kind"], text.strip()
+        where = {"in": need["in"], "request": need["request"]}
+        if kind == "permission":
+            decision = {"allow": "once", "always": "always", "deny": "reject"}.get(action)
+            if not decision:
+                raise web.HTTPBadRequest(text=f"Unknown action {action!r}.")
+            if action == "always" and not need["always"]:
+                raise web.HTTPConflict(text="opencode has no “always” for this one: allow it, or deny it.")
+            ask = ("permission", {**where, "decision": decision, "message": text if action == "deny" else ""})
+            said = {"allow": "Allowed it", "always": "Allowed from now on: " + ", ".join(need["always"]), "deny": "Denied it"}[action]
+        elif action == "deny":
+            ask, said = ("cancel", where), "Dismissed the question"
+        elif kind == "question":
+            qs, at = need["questions"], need["step"]
+            if step is not None and step != at:
+                raise web.HTTPConflict(text="It has moved on to another question: answer that one.")
+            if at < len(qs):
+                value, shown = form_value(qs[at], action, index, text, indices)
+                need["answers"][str(qs[at]["key"])] = value
+                need["review"] = [*need["review"][:at], [str(qs[at].get("header") or qs[at].get("question")), shown]]
+                if len(qs) > 1:
+                    need["step"] = at + 1
+                    self.seen = True
+                    Bus.changed()
+                    return f"Answered: {shown}"
+                said = f"Answered: {shown}"
+            elif action != "submit":
+                raise web.HTTPBadRequest(text="Submit the answers, or dismiss them.")
+            else:
+                said = "; ".join(f"{h}: {a}" for h, a in need["review"])
+            ask = ("form", {**where, "answer": {k: v for k, v in need["answers"].items() if v is not None}})
+        else:
+            raise web.HTTPConflict(text="Answer this one in the terminal.")
+        need["answered"] = {"action": action, "at": now()}
+        try:
+            await self.ask_plugin(ask[0], **ask[1])
+        except web.HTTPException:
+            need.pop("answered", None)
+            raise
+        self.seen = True
+        self.add_log("you", said)
+        Bus.changed()
+        return said
+
     def end_agent(self, why: str) -> None:
         self.hooks = False
         self.agent = ""
@@ -1097,6 +1294,10 @@ class Session:
         one by one, and what is written around them apart."""
         if not self.term:
             return
+        if self.has_plugin():  # handed to opencode itself, whatever is on its prompt line
+            parts = self.file_parts(text)
+            await self.ask_plugin("prompt", text=" ".join(x.strip() for x in parts[::2] if x.strip()), files=parts[1::2])
+            return
         await self.set_aside()
         self.sent = text
         parts = self.file_parts(text)
@@ -1119,7 +1320,7 @@ class Session:
         terminal). Ctrl+U clears a row of the box, or joins an empty one to the row above; unlike
         Ctrl+C, it does nothing to an empty box."""
         async with self.typing:
-            if not self.term or not self.prompt or self.spoke:
+            if not self.term or not self.prompt or self.spoke or self.agent != "claude":
                 return {}
             for _ in range(15):  # until its box is drawn: a slow computer takes a while
                 if holds(prompt_box(self.term.lines()), self.prompt):
@@ -1176,7 +1377,7 @@ class Session:
         first, and they follow its turn."""
         if not self.held or not self.queued or not self.term or now() - self.held < 1 or self.typing.locked() or self.state not in ("done", "idle"):
             return
-        box = prompt_box(self.term.lines())
+        box = prompt_box(self.term.lines()) if self.agent != "opencode" else ""
         if not box or not (holds(box, self.prompt) or self.last_input > self.held):
             self.held = 0.0
             asyncio.ensure_future(self.deliver_queued())
@@ -1226,7 +1427,7 @@ class Session:
             # (Anything else in the foreground may be a program Claude itself started.)
             self.fg_missing = self.fg_missing + 1 if p and not fg else 0
             if self.fg_missing >= 3:
-                self.end_agent("Claude is no longer running")
+                self.end_agent(f"{'Claude' if self.agent == 'claude' else self.agent} is no longer running")
                 changed = True
         elif agent and now() - self.agent_since > 5:
             # No hooks: guess from the output, leaving out the start-up screen and the
@@ -1267,7 +1468,7 @@ class Session:
         """Which of several questions Claude's dialog shows, or its review, read off the screen
         into need["step"] (and need["review"]), so the page offers that one. True if it moved."""
         need = self.need
-        if self.state != "needs" or not need or need.get("kind") != "question" or not self.term:
+        if self.state != "needs" or not need or need.get("kind") != "question" or need.get("request") or not self.term:
             return False
         qs = [q for q in need.get("questions") or [] if isinstance(q, dict)]
         if len(qs) < 2:
@@ -1289,11 +1490,14 @@ class Session:
                 return
 
     async def answer(self, action: str, index: int | None, text: str, step: int | None = None,
-                     indices: list[int] | None = None) -> str:
+                     indices: list[int] | None = None, request: str = "") -> str:
         """Answer the prompt on screen with the keys a person would press. For Claude's
-        questions, `step` is the one the page showed: refused if the dialog has moved on."""
+        questions, `step` is the one the page showed: refused if the dialog has moved on. So is an
+        answer to another of opencode's requests than the one that waits now."""
         if self.answering:  # a second tap
             raise web.HTTPConflict(text="Your last answer is still on its way.")
+        if request and self.need and request != self.need.get("request"):
+            raise web.HTTPConflict(text="It has moved on to another request: answer that one.")
         self.answering = True
         try:
             return await self._answer(action, index, text, step, indices)
@@ -1304,6 +1508,8 @@ class Session:
         need = self.need
         if self.state != "needs" or not need or not self.term:
             raise web.HTTPConflict(text="Nothing is waiting for an answer.")
+        if need.get("request"):
+            return await self.answer_request(need, action, index, text, step, indices)
         lines = await self.prompt_lines()
         if self.state != "needs" or self.need is not need or not self.term:  # answered in the terminal meanwhile
             raise web.HTTPConflict(text="Nothing is waiting for an answer.")
@@ -1528,6 +1734,37 @@ def holds(box: str, prompt: str) -> bool:
 def plain_prompt(text: str) -> str:
     """A prompt as it was written: Claude Code puts tags around what was pasted, when it is long."""
     return re.sub(r'\n</pasted_content id="\w+">\n?', "", re.sub(r'\n*<pasted_content id="\w+">\n', "", text))
+
+
+def form_value(q: dict[str, Any], action: str, index: int | None, text: str, indices: list[int] | None) -> tuple[Any, str]:
+    """The answer to one question of an opencode form, as it takes it, and as the page shows it."""
+    opts = [o for o in q.get("options") or [] if isinstance(o, dict)]
+    picked = indices if indices is not None else [] if index is None else [index]
+    if any(not 0 <= i < len(opts) for i in picked):
+        raise web.HTTPBadRequest(text="No such option.")
+    labels = [str(opts[i].get("label") or opts[i].get("value")) for i in sorted(set(picked))]
+    values = [opts[i].get("value", opts[i].get("label")) for i in sorted(set(picked))]
+    if q.get("multiSelect") and action in ("options", "option"):
+        return values, ", ".join(labels) or "nothing"
+    if action == "option" and len(values) == 1 and not q.get("multiSelect"):
+        return values[0], labels[0]
+    if action == "other" and text and q.get("custom"):
+        if q.get("type") in ("number", "integer"):
+            try:
+                return (int if q["type"] == "integer" else float)(text), text
+            except ValueError:
+                raise web.HTTPBadRequest(text="It asks for a number.")
+        return text, short(text, 120)
+    raise web.HTTPBadRequest(text="Pick an option." if opts else "Type an answer.")
+
+
+def opencode_answer(need: dict[str, Any], ev: dict[str, Any]) -> str:
+    """What was answered in opencode's own terminal, for the log."""
+    reply = {"once": "Allowed it", "always": "Allowed it from now on", "reject": "Denied it" if need["kind"] == "permission" else "Dismissed the question"}
+    if isinstance(ev.get("answer"), dict):
+        given = [", ".join(map(str, v)) if isinstance(v, list) else str(v) for v in ev["answer"].values()]
+        return "Answered: " + short("; ".join(given), 200)
+    return reply.get(str(ev.get("reply")), "Answered it")
 
 
 def answer_summary(need: dict[str, Any], tool: str, ev: dict[str, Any]) -> str:
@@ -3386,7 +3623,7 @@ def bundle() -> tuple[str, bytes]:
     if _BUNDLE is None:
         import hashlib
 
-        files = [ROOT / "server.py", *sorted(p for p in (ROOT / "bin").iterdir() if p.is_file()),
+        files = [ROOT / "server.py", *sorted(p for p in (ROOT / "bin").rglob("*") if p.is_file() and "__pycache__" not in p.parts),
                  *sorted(p for p in STATIC.rglob("*") if p.is_file() and p.name != ".DS_Store")]
         h = hashlib.sha256()
         members = []
@@ -3574,7 +3811,8 @@ def remote_config() -> bytes:
     after = float(CONFIG["notify"].get("waiting_after_minutes") or 0)
     return (f"# Written by the mute on {HOST}; changes are lost.\n[notify]\nwaiting_after_minutes = {after}\n"
             "[ntfy]\npush_after_minutes = 0\n"
-            f"[claude]\nhooks = {'true' if hooks_on() else 'false'}\n").encode()
+            f"[claude]\nhooks = {'true' if hooks_on() else 'false'}\n"
+            f"[opencode]\nplugin = {'false' if CONFIG['opencode'].get('plugin') is False else 'true'}\n").encode()
 
 
 _HERE: dict[str, tuple[tuple[str, int], str]] = {}  # program -> ((real path, mtime), version)
@@ -4676,6 +4914,43 @@ def hooks_on() -> bool:
     return CONFIG.get("claude", {}).get("hooks", True) is not False
 
 
+def read_jsonc(text: str) -> Any:
+    """JSON with comments and trailing commas, as opencode's settings may have."""
+    keep = r'("(?:\\.|[^"\\])*")'
+    text = re.sub(keep + r"|//[^\n]*|/\*.*?\*/", lambda m: m[1] or "", text, flags=re.S)
+    return json.loads(re.sub(keep + r"|,(?=\s*[}\]])", lambda m: m[1] or "", text))
+
+
+def opencode_env(env: dict[str, str]) -> dict[str, str]:
+    """What has opencode, in a session, load mute's plugin (bin/opencode-mute): settings given in
+    the environment, over the user's own cli.json. A list there replaces theirs, so it starts with
+    the plugins they have, their relative paths spelled out. opencode 1.x knows nothing of it, and
+    is read from the terminal."""
+    if CONFIG.get("opencode", {}).get("plugin", True) is False:
+        return {}
+    name, home = "OPENCODE_CLI_CONFIG_CONTENT", Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
+    given: dict[str, Any] = {}
+    theirs: list[Any] = []
+    try:
+        if env.get(name):
+            given = read_jsonc(env[name])
+        theirs = given.get("plugins") or read_jsonc((home / "cli.json").read_text(encoding="utf-8")).get("plugins") or []
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    def whole(p: Any) -> Any:
+        if isinstance(p, dict):
+            return {**p, "package": whole(p.get("package"))}
+        return os.path.normpath(home / p) if isinstance(p, str) and p.startswith(("./", "../")) else p
+
+    mine = str(BIN / "opencode-mute")
+    return {name: json.dumps({**(given if isinstance(given, dict) else {}), "plugins": [whole(p) for p in theirs if os.path.basename(str(p)) != "opencode-mute"] + [mine]})}
+
+
+# An opencode conversation's id.
+OPENCODE_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
+
+
 def with_hooks(command: str) -> str:
     """`claude …` as mute types it: with the hook settings, so the session reports what it is
     doing (unless [claude] hooks = false), and with this computer's claude_args."""
@@ -5064,7 +5339,11 @@ async def restore_session(sid: str, meta: dict[str, Any]) -> None:
     claude = meta.get("agent") == "claude" or meta.get("fg_agent") == "claude"
     cid = str((meta.get("claude_id") if claude else "") or meta.get("resume") or "")
     cwd, command, why = str(meta.get("cwd") or ""), "", ""
-    if cid and CONVO_ID.fullmatch(cid):
+    who = "Claude"
+    if not claude and OPENCODE_ID.fullmatch(cid or (str(meta.get("claude_id") or "") if meta.get("agent") == "opencode" else "")):
+        cid, who = cid or str(meta["claude_id"]), "opencode"
+        command = f"opencode --session {cid}"
+    elif cid and CONVO_ID.fullmatch(cid):
         convo = await asyncio.to_thread(find_conversation, cid, claude_ids())
         if not convo:
             why = "its Claude conversation was not found"
@@ -5076,11 +5355,11 @@ async def restore_session(sid: str, meta: dict[str, Any]) -> None:
             cwd, command = convo["cwd"], with_hooks(f"claude --resume {cid}")
     if not cwd or not os.path.isdir(cwd):
         if command:
-            command, why = "", f"the folder its Claude conversation started in is gone ({tilde(cwd)})"
+            command, why = "", f"the folder its {who} conversation started in is gone ({tilde(cwd)})"
         cwd = (project_folder(project) if project else "") or default_folder() or str(Path.home())
         if not os.path.isdir(cwd):
             cwd = str(Path.home())
-    if command and claude_wanted_here():
+    if command and who == "Claude" and claude_wanted_here():
         for _ in range(300):  # on another computer, Claude may still be downloading
             if (Path(claude_bin_dir()) / "claude").exists():
                 break
@@ -5093,12 +5372,12 @@ async def restore_session(sid: str, meta: dict[str, Any]) -> None:
     s = await Session.spawn(str(meta.get("name") or ""), project, cwd, sid=sid, meta=keep)
     if command and s.term:
         s.command, s.command_since, s.resume = command, now(), cid
-        s.add_log("mute", "Brought back after a restart: Claude carries on its conversation"
+        s.add_log("mute", f"Brought back after a restart: {who} carries on its conversation"
                   + (" (its turn was cut off: tell it to carry on)" if cut else ""))
     else:
         s.add_log("mute", f"Brought back after a restart, as a shell in {tilde(cwd)}" + (f" ({why})" if why else ""))
     log.info("session %s (%s): brought back after a restart, %s%s", sid, s.label(),
-             f"to resume Claude conversation {cid}" if command else "as a shell", f" ({why})" if why else "")
+             f"to resume {who} conversation {cid}" if command else "as a shell", f" ({why})" if why else "")
     Bus.changed()
 
 
@@ -5200,7 +5479,7 @@ async def api_session_answer(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="indices: a list of option numbers")
     try:
         said = await s.answer(action, int(index) if index is not None else None, str(body.get("text") or ""),
-                              step=int(step) if step is not None else None, indices=indices)
+                              step=int(step) if step is not None else None, indices=indices, request=str(body.get("request") or ""))
     except web.HTTPException as e:
         log.warning("session %s (%s): answer %s%s refused: %s", s.id, s.label(), action,
                     f" {index}" if index is not None else "", e.text)
@@ -5247,10 +5526,13 @@ async def api_session_stop(request: web.Request) -> web.Response:
         raise web.HTTPConflict(text="It isn't working on anything now.")
     s.stopping, back = True, {}
     try:
-        await s.term.write(b"\x1b")
-        if "opencode" in (s.agent, s.fg_agent):  # it asks for a second one
-            await asyncio.sleep(0.3)
+        if s.has_plugin():
+            await s.ask_plugin("interrupt")
+        else:
             await s.term.write(b"\x1b")
+            if "opencode" in (s.agent, s.fg_agent):  # it asks for a second one
+                await asyncio.sleep(0.3)
+                await s.term.write(b"\x1b")
         if s.hooks:
             for _ in range(30):
                 await asyncio.sleep(0.1)
@@ -5486,6 +5768,14 @@ async def api_hook(request: web.Request) -> web.Response:
         if isinstance(ev, dict):
             s.on_hook(ev)
     return web.json_response({})
+
+
+async def api_hook_commands(request: web.Request) -> web.Response:
+    """What mute's plugin in opencode is asked to do: held until there is something (Session.commands)."""
+    s = Session.all.get(request.match_info["id"])
+    if not s:
+        raise web.HTTPNotFound()
+    return web.json_response(await s.commands())
 
 
 async def api_project_create(request: web.Request) -> web.Response:
@@ -5864,6 +6154,7 @@ async def on_shutdown(app: web.Application) -> None:
     for ws in list(Bus.clients):
         await ws.close(code=1001, message=b"server restarting")
     for s in list(Session.all.values()):
+        s.wake_plugin(False)
         if s.term:
             save_replay(s.id, bytes(s.term.history), s.term.sizes)
             await s.term.shutdown()
@@ -6020,6 +6311,7 @@ def main() -> None:
           for path, fn in (("tree", api_tree), ("file", api_file), ("file/raw", api_file_raw), ("find", api_find))],
         web.get("/api/sessions/{id}/paths", api_paths),
         web.post("/api/hook/{id}", api_hook),
+        web.post("/api/hook/{id}/commands", api_hook_commands),
         web.post("/api/notify", api_notify),
         web.patch("/api/notifications", api_notes_update),
         web.post("/api/projects", api_project_create),

@@ -305,7 +305,12 @@ Computers added from the page are kept in `state/hosts.json`. Two mutes (a test 
 
 - **Claude Code** reports through hooks: every event is posted to mute by `bin/mute-hook`. The hooks are loaded only in mute sessions, with `claude --settings state/claude-hooks.json`. Mute adds that flag when it starts Claude itself. When you type `claude` in a mute shell yourself (your alias included), a `claude` function exported into that shell adds it. Nothing is installed globally, and `claude` outside mute is unchanged.
 - **Claude Code without hooks**: with `[claude] hooks = false` in the config, Claude in mute's sessions gets none of this, and mute reads it from the terminal, as below. The page can then no longer answer Claude's questions, permissions or plans, nor show its last words or to-do list, and a turn that ends on a scheduled wakeup no longer counts as waiting. mute still learns which conversation runs in a session, from Claude's own files, so a restart still resumes it. Restart mute after changing it; a Claude already running keeps what it started with.
-- **opencode and Codex** are read from the terminal. While the agent is the foreground program, these rules apply:
+- **opencode 2.x** reports through a plugin of mute's, `bin/opencode-mute`, which its terminal loads in mute's sessions only: mute names it in `OPENCODE_CLI_CONFIG_CONTENT`, after the terminal plugins your own `cli.json` lists, so yours still load. Nothing is installed globally, and `opencode` outside mute is unchanged. The page then has what it has for Claude: its last words, its permissions and questions to answer, Stop, messages, and its conversation resumed after a restart of the computer.
+  - A session follows the conversation on its screen. Go to another one there (a tab, `/new`), and the session is about that one.
+  - opencode runs its agents in a server of its own, in the background, that outlives its terminals. Closing a session in mute stops the turn it is on; quitting opencode yourself while it works doesn't.
+  - Terminal plugins turned on in opencode's own settings while it runs show in the next session you start.
+  - `[opencode] plugin = false` in the config turns this off: opencode is then read from the terminal, as below. Restart mute after changing it; it applies to new sessions.
+- **opencode 1.x, Codex and other agents** are read from the terminal (Codex has not been tried yet). While the agent is the foreground program, these rules apply:
   - output after you typed something means it is working;
   - a quiet terminal means it is your turn;
   - a bell or a terminal notification means it needs you.
@@ -313,7 +318,9 @@ Computers added from the page are kept in `state/hosts.json`. Two mutes (a test 
 
 ## Answering from the page
 
-Permission prompts, questions and plan approvals show in the Inbox together with what the agent said before asking, and in a bar under the agent's terminal. Answering types the same keys you would, and only once the prompt is actually on screen. When Claude asks several questions at once, the page shows them one at a time ("Question 2 of 3"), follows the terminal when you answer there instead, and ends with the review of your answers and Submit answers. A question that takes several answers has boxes to tick, then Next. You can also send a reply. If the agent is working, the reply is queued and typed in when its turn ends.
+Permission prompts, questions and plan approvals show in the Inbox together with what the agent said before asking, and in a bar under the agent's terminal. Answering Claude types the same keys you would, and only once the prompt is actually on screen. When it asks several questions at once, the page shows them one at a time ("Question 2 of 3"), follows the terminal when you answer there instead, and ends with the review of your answers and Submit answers. A question that takes several answers has boxes to tick, then Next. You can also send a reply. If the agent is working, the reply is queued and typed in when its turn ends.
+
+opencode is answered through its plugin, not with keys. The page also says what Always would cover, as opencode tells it: `touch *` for a command, "every edit" for a file. A subagent's requests show in the session that started it, and when several wait at once they come one after the other. Denying one without a word ends its turn; with a word, it carries on from what you said.
 
 ![The Inbox: decisions waiting on you (a question, a permission), a finished turn to review, and Claude's question open beside them with its three answers](inbox.png)
 

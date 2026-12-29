@@ -31,9 +31,16 @@ public_url = ""
 # Claude in mute's sessions loads mute's hooks (claude --settings <state>/claude-hooks.json): they
 # tell mute what Claude is doing, so the page can answer its questions and permissions, show its
 # last words and to-do list, and see a turn that ends waiting. false: Claude runs without them and
-# is read from the terminal, as opencode is (a restart still resumes it in its conversation).
+# is read from the terminal (a restart still resumes it in its conversation).
 # Other computers follow this setting. It applies to Claude started after mute restarts.
 hooks = true
+
+[opencode]
+# opencode 2.x in mute's sessions loads mute's plugin (bin/opencode-mute), which tells mute what it
+# is doing and passes on what the page answers. Yours still load. false: it is read from the
+# terminal, as opencode 1.x is. Other computers follow this setting. For sessions started after mute
+# restarts.
+plugin = true
 
 # Other computers, reached over SSH (Add a computer, in the Explorer). Every key is optional.
 # [remote]
