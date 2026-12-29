@@ -145,7 +145,7 @@ Right-click a session (long-press on a phone), in the Explorer or in a project p
 | `b` | the notifications |
 | `,` | the settings |
 | `j`, `k` | the next or previous item in the Inbox |
-| `a`, `⇧ A`, `d` | allow, always allow, deny |
+| `a`, `⇧ A`, `d` | allow, always allow (Claude has no such choice for a file's edit), deny |
 | `1` – `9` | pick an answer |
 | `s`, `e`, `o`, `r` | snooze it 10 minutes, mark a finished turn seen, open its terminal, write a reply |
 | `F2` | rename what is picked in the Explorer |

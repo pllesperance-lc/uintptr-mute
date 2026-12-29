@@ -369,6 +369,8 @@ class Term:
         self.preview: list[str] = []
         self.preview_at = 0.0
         self._tail = b""  # an OSC sequence cut off at the end of the last read
+        self.aside: bytearray | None = None  # what it writes during a peek
+        self.peeking = asyncio.Lock()
         self.master, slave = os.openpty()
         set_winsize(self.master, *size)
         self.proc = subprocess.Popen(
@@ -391,6 +393,9 @@ class Term:
             self._ended()
             return
         self._signals(data)
+        if self.aside is not None:
+            self.aside += data
+            return
         self.history += data
         if len(self.history) > self.HISTORY:
             cut = self.history.find(b"\n", len(self.history) - self.HISTORY) + 1 or len(self.history) - self.HISTORY
@@ -538,12 +543,47 @@ class Term:
         if (cols, rows) != self.size and self.s.term is self:
             self.size = (cols, rows)
             self._sized()
-            set_winsize(self.master, cols, rows)
+            if self.aside is None:  # else the peek's end sets it
+                set_winsize(self.master, cols, rows)
             self.lines()
             self.screen.resize(rows, cols)
             self.screen.ensure_vbounds()  # pyte leaves the cursor where it was, under a shorter screen
             for ws, queue in self.viewers.items():
                 queue.put_nowait({"type": "size", "cols": cols, "rows": rows, "mine": ws is by})
+
+    PEEK_ROWS = 120
+
+    async def peek(self, there: Callable[[list[str]], bool]) -> list[str] | None:
+        """The screen as the program draws it on a taller terminal: what this one has no room for.
+        None if what was wanted is not `there` within a second. Nobody sees it: what is written
+        meanwhile is kept from the pages and the replay, and back at its own size the program
+        draws its whole screen again, as Claude does at each new size (2.1.358: in 15 ms)."""
+        async with self.peeking:
+            cols, rows = self.size
+            if self.s.term is not self or rows >= self.PEEK_ROWS:
+                return None
+            self.aside = bytearray()
+            seen, end = 0, time.monotonic() + 1
+            try:
+                set_winsize(self.master, cols, self.PEEK_ROWS)
+                while time.monotonic() < end and self.s.term is self:
+                    await asyncio.sleep(0.05)
+                    if len(self.aside) != seen:
+                        seen = len(self.aside)  # still drawing
+                    elif seen:
+                        screen = pyte.Screen(cols, self.PEEK_ROWS)
+                        with contextlib.suppress(Exception):  # a confused emulator: not there
+                            pyte.ByteStream(screen).feed(bytes(self.aside))
+                        if there(lines := [line.rstrip() for line in screen.display]):
+                            return lines
+                return None
+            except OSError:
+                return None
+            finally:
+                self.aside = None
+                if self.s.term is self:
+                    with contextlib.suppress(OSError):
+                        set_winsize(self.master, *self.size)
 
     async def shutdown(self) -> None:
         for ws in list(self.viewers):
@@ -649,6 +689,7 @@ class Session:
         self.aside = False  # set_aside did, for the message being sent
         self.stopping = False  # by the page's Stop
         self.typing = asyncio.Lock()  # what mute types is one thing at a time
+        self.answering = False  # an answer from the page is on its way
         self.queued: list[str] = meta.get("queued", [])
         self.todos: list[dict[str, Any]] = meta.get("todos", [])
         self.notified: float = meta.get("notified", 0)
@@ -1210,7 +1251,19 @@ class Session:
 
     # -- answering from the page
 
-    def follow_question_step(self) -> bool:
+    async def prompt_lines(self) -> list[str]:
+        """The screen's lines from Claude's prompt on. One too tall for the screen scrolls: on a
+        phone, under the page's own bar, no more than a few words of an option were left, which
+        say nothing of the question asked, and every answer was refused (2026-12-29). Such a one
+        is read whole, off a taller terminal (Term.peek)."""
+        if not self.term:
+            return []
+        lines = self.term.lines()
+        if prompt_cut(lines) and (whole := await self.term.peek(lambda seen: bool(prompt_foot(seen)))):
+            return whole[last_rule(whole) + 1:]  # the conversation above it is on that one too
+        return lines
+
+    def follow_question_step(self, lines: list[str] | None = None) -> bool:
         """Which of several questions Claude's dialog shows, or its review, read off the screen
         into need["step"] (and need["review"]), so the page offers that one. True if it moved."""
         need = self.need
@@ -1219,7 +1272,7 @@ class Session:
         qs = [q for q in need.get("questions") or [] if isinstance(q, dict)]
         if len(qs) < 2:
             return False
-        dlg = question_dialog(self.term.lines())
+        dlg = question_dialog(self.term.lines() if lines is None else lines)
         at = question_step(qs, dlg)
         review = dlg["review"] if at == len(qs) else []
         if at is None or (at, review) == (need.get("step"), need.get("review")):
@@ -1232,17 +1285,29 @@ class Session:
         """After an answer from the page, the dialog shows the next question within a moment."""
         for pause in (0.3, 0.5, 1.0, 2.0):
             await asyncio.sleep(pause)
-            if self.follow_question_step():
+            if self.state != "needs" or self.follow_question_step(await self.prompt_lines()):
                 return
 
     async def answer(self, action: str, index: int | None, text: str, step: int | None = None,
                      indices: list[int] | None = None) -> str:
         """Answer the prompt on screen with the keys a person would press. For Claude's
         questions, `step` is the one the page showed: refused if the dialog has moved on."""
+        if self.answering:  # a second tap
+            raise web.HTTPConflict(text="Your last answer is still on its way.")
+        self.answering = True
+        try:
+            return await self._answer(action, index, text, step, indices)
+        finally:
+            self.answering = False
+
+    async def _answer(self, action: str, index: int | None, text: str, step: int | None, indices: list[int] | None) -> str:
         need = self.need
         if self.state != "needs" or not need or not self.term:
             raise web.HTTPConflict(text="Nothing is waiting for an answer.")
-        screen = "\n".join(self.term.lines())
+        lines = await self.prompt_lines()
+        if self.state != "needs" or self.need is not need or not self.term:  # answered in the terminal meanwhile
+            raise web.HTTPConflict(text="Nothing is waiting for an answer.")
+        screen = "\n".join(lines)
         kind = need["kind"]
         keys: bytes | list[bytes]
         final = log_it = True  # the answer ends the prompt; it goes to the log as `said`
@@ -1259,8 +1324,10 @@ class Session:
             if not re.search(r"Do you want|proceed\?", screen):
                 raise web.HTTPConflict(text="The permission prompt is not on screen; open the terminal.")
             keys = {"allow": pick(r"Yes\b", b"1"),
-                    "always": pick(r"Yes, and (always|don't ask)", b""),
+                    "always": pick(r"Yes, and (always|don['’]t ask)", b""),
                     "deny": pick(r"No\b", b"\x1b")}.get(action, b"")
+            if action == "always" and not keys:  # for an edit, "switch to accept edits": more than was asked
+                raise web.HTTPConflict(text="Claude has no “always” for this one: allow it, or pick another choice in the terminal.")
             said = {"allow": "Allowed it", "always": "Allowed it from now on", "deny": "Denied it"}.get(action, "")
         elif kind == "plan":
             if not options:
@@ -1269,11 +1336,12 @@ class Session:
             said = {"allow": "Approved the plan", "deny": "Sent it back to planning"}.get(action, "")
         elif kind == "question":
             qs = [q for q in need.get("questions") or [] if isinstance(q, dict)]
-            dlg = question_dialog(self.term.lines())
+            dlg = question_dialog(lines)
             at = question_step(qs, dlg)
             if at is None:
                 raise web.HTTPConflict(text="The question is not on screen; open the terminal.")
             if step is not None and step != at:
+                self.follow_question_step(lines)  # so the page shows that one
                 raise web.HTTPConflict(text="It has moved on to another question: answer that one.")
 
             def entry(pattern: str, fallback: bytes) -> bytes:
@@ -1372,14 +1440,32 @@ DIALOG_OPTION = re.compile(r"^\s*(❯\s*)?(?:[↑↓]\s*)?(\d)\.\s+(?:\[(.)\]\s+
 # The bar Claude (2.1.357) draws before each line of a question. On a phone's width the question
 # wraps early, and a bar in the middle of its text hid it: answers from a phone were refused.
 DIALOG_BAR = re.compile(r"^\s*[│┃▏▎]\s?")
+# Above a prompt's last line, when the screen has no room for the whole of it: " ↑ 13 more lines · +3 more options".
+PROMPT_CUT = re.compile(r"^\s*(?:[↑↓]\s*\d+ more lines?\b|\+\d+ more options?\b)")
+
+
+def prompt_foot(lines: list[str]) -> list[str]:
+    """The screen's last few lines when it ends with a prompt of Claude's ("… · esc to cancel",
+    which wraps on a phone), else none."""
+    shown = [line for line in lines if line.strip()][-5:]
+    return shown if "esc to cancel" in " ".join(" ".join(shown).split()).lower() else []
+
+
+def prompt_cut(lines: list[str]) -> bool:
+    """Whether the screen ends with a prompt that it has no room for."""
+    return any(PROMPT_CUT.match(line) for line in prompt_foot(lines))
+
+
+def last_rule(lines: list[str]) -> int:
+    """Where the rule Claude draws above a prompt is, -1 without one."""
+    return max((i for i, line in enumerate(lines) if re.match(r"^\s*─{10,}\s*$", line)), default=-1)
 
 
 def question_dialog(lines: list[str]) -> dict[str, Any]:
     """What the screen shows under Claude's last rule: its text (one line), its numbered entries
     (number, label, checked or None, under the cursor), whether the cursor is on the last,
     unnumbered entry, and a review's "Header: answer" lines."""
-    rule = max((i for i, line in enumerate(lines) if re.match(r"^\s*─{10,}\s*$", line)), default=-1)
-    region = lines[rule + 1:]
+    region = lines[last_rule(lines) + 1:]
     options: list[dict[str, Any]] = []
     end_cursor, review = False, []
     for line in region:
