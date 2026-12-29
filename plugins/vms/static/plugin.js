@@ -1,6 +1,6 @@
 'use strict';
-/* mute's VMs plugin, the page's part: what lc_sensor's vmtop.py watches (the test VMs in
-   Google Cloud and on the UTM Macs), from the server's feed (plugin.py). The page asks for
+/* mute's VMs plugin, the page's part: the VMs of a Google Cloud project, and those an extra
+   program adds (on Macs), from the server's feed (plugin.py). The page asks for
    it every few seconds while it shows the VMs, and that asking is what keeps the feed
    running on the server. */
 (() => {
@@ -31,14 +31,14 @@
   }
   document.addEventListener('visibilitychange', want);
 
-  // vmtop's colours, near each OS family's brand (256-colour indexes there, hex here).
+  // Near each OS family's brand.
   const OS_COLORS = {
     macOS: '#d0d0d0', Windows: '#5fafff', Debian: '#e0457b', Ubuntu: '#ff8700', RHEL: '#ff5f5f',
     CentOS: '#af87ff', Rocky: '#00d787', AlmaLinux: '#00d7ff', SLES: '#87d75f', openSUSE: '#87d75f',
     Fedora: '#3b9bff', 'Container-Optimized': '#5f87ff', FreeBSD: '#ff4d4d', Linux: '#ffaf00',
   };
   const ARCH_COLORS = { x86_64: '#00afaf', arm64: '#d75fd7' };
-  // vmtop's PLATFORM colours, but macOS in its OS grey rather than red, which here means trouble.
+  // macOS is grey: red here means trouble.
   const PLATFORM_COLORS = { Linux: '#ffaf00', Windows: '#00afff', FreeBSD: '#d70000', macOS: '#d0d0d0' };
   const FALLBACK_COLORS = ['#87afd7', '#d7af87', '#afd7af', '#d7afd7', '#ffaf87', '#afd7d7', '#ffd7af', '#87d7ff'];
 
@@ -70,9 +70,9 @@
   const spentBy = vm => vm.hourly != null && upSecs(vm) != null ? vm.hourly * upSecs(vm) / 3600 : null;
   const whereText = vm => vm.utm ? vm.where.replace(/^utm:/, '') : vm.where;
 
-  // Who a VM is for: its owner label (lc_sensor's Terraform sets it; "maxime" for maxime-b183,
-  // a session's), the owner a UTM VM's name ends with, or else the account that created it,
-  // from the audit log.
+  // Who a VM is for: its owner label ("maxime" for maxime-b183, a session's), the owner the extra
+  // program reads in the name of a VM of its own, or else the account that created it, from the
+  // audit log.
   const OWNER_FROM = { label: 'its owner label', name: 'from its name', audit: 'created it, says the audit log' };
   const ownerTip = vm => vm.owner ? `${vm.owner.full}: ${OWNER_FROM[vm.owner.from] || ''}` : vm.owner_note || '';
   const ownerCell = vm => vm.owner ? `<span class="vowner" title="${esc(ownerTip(vm))}">${esc(vm.owner.user)}</span>`
@@ -86,12 +86,12 @@
     return `${m}m`;
   }
 
-  // Green, yellow, orange, red, as vmtop colours its bars.
+  // Green, yellow, orange, red.
   const level = v => v < 0.4 ? 'ok' : v < 0.65 ? 'mid' : v < 0.8 ? 'high' : 'max';
 
-  // Every graph of a kind ends on the newest point of any VM, as in vmtop: Cloud Monitoring
-  // lags a minute or more behind, the Macs and the VMs that measure themselves (lc_guest) do
-  // not, and the sensors are sampled apart from both.
+  // Every graph of a kind ends on the newest point of any VM: Cloud Monitoring lags minutes
+  // behind, what the extra program measures does not (`live`), and the sensors are sampled
+  // apart from both.
   function ends(d) {
     const e = { live: 0, late: 0, sensor: 0 };
     for (const vm of d.vms) {
@@ -250,7 +250,7 @@
   });
 
   // ----- Columns: a click on a heading sorts the VMs of each group by it (numbers biggest
-  // first), a second click reverses, a third goes back to vmtop's order. Dragging a heading's
+  // first), a second click reverses, a third goes back to the order of their names. Dragging a heading's
   // right edge sets the column's width; a double-click on the edge lets it fit its contents
   // again. Both are kept by mute's server, as the row height is.
   const SORT_KEY = 'vms.sort', WIDTH_KEY = 'vms.columns';
@@ -288,7 +288,7 @@
     if (typeof a === 'number') return a - b;
     return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
   }
-  // vmtop's order when nothing is sorted; ties keep it too.
+  // The feed's order, by name, when nothing is sorted; ties keep it too.
   function sorted(vms) {
     const by = sort && SORTS[sort.col];
     if (!by) return vms;
@@ -328,13 +328,13 @@
     };
   }
 
-  // What is wrong or still coming: the feed's own state, then vmtop's notes.
+  // What is wrong or still coming: the feed's own state, then its notes.
   function banners() {
     const d = V.data, out = [];
     if (V.failed) out.push(['bad', V.failed]);
     if (V.error) out.push(['bad', V.error + (V.retry ? ` (trying again in ${V.retry}s)` : '')]);
-    if (!d && !V.error && !V.failed) out.push(['info', 'Starting vmtop: the first poll takes a few seconds.']);
-    else if (d && V.state !== 'running' && !V.error && !V.failed) out.push(['info', `Showing the VMs as of ${clock(d.t)}: starting vmtop again.`]);
+    if (!d && !V.error && !V.failed) out.push(['info', 'Asking for the VMs: the first poll takes a few seconds.']);
+    else if (d && V.state !== 'running' && !V.error && !V.failed) out.push(['info', `Showing the VMs as of ${clock(d.t)}: asking again.`]);
     for (const n of d?.notes || []) out.push(['bad', n]);
     for (const m of d?.macs || []) if (m.note) out.push(['warn', m.note]);
     return out.map(([cls, text]) => `<div class="vbanner ${cls}">${esc(text)}</div>`).join('');
@@ -351,7 +351,7 @@
     const big = { w: 260, h: 56, big: true };
     const graphs = vm.running ? `<div class="vgraphs">
         <div><h3>CPU</h3>${spark(vm.cpu, endOf(vm, e), 'CPU', big)}</div>
-        <div><h3>Memory${vm.pressure ? ` <span class="vtag warn">${esc(vm.pressure)} pressure</span>` : ''}</h3>${vm.mem.length ? spark(vm.mem, endOf(vm, e), 'Memory', big) : '<p class="muted small">Not measured: memory needs lc_guest, a Linux E2 VM or the Ops Agent.</p>'}</div>
+        <div><h3>Memory${vm.pressure ? ` <span class="vtag warn">${esc(vm.pressure)} pressure</span>` : ''}</h3>${vm.mem.length ? spark(vm.mem, endOf(vm, e), 'Memory', big) : '<p class="muted small">Not measured: Google Cloud only knows the memory of Linux VMs on E2 machines, or with the Ops Agent.</p>'}</div>
         ${vm.sensor_cpu.length || vm.sensor_rss != null ? `<div><h3>Sensor${vm.sensor_rss != null ? ` <span class="muted">${mib(vm.sensor_rss)}</span>` : ''}</h3>${spark(vm.sensor_cpu, e.sensor, 'Sensor CPU', { ...big, cores: true })}</div>` : ''}
       </div>` : '';
     const spent = spentBy(vm);
@@ -370,7 +370,7 @@
         ${fact('Address', ssh ? `<code>${esc(ssh)}</code> ${btn('copy', 'Copy ssh', { text: `ssh ${ssh}` }, 'small ghost')}` : '')}
         ${fact('Disks', disks)}
         ${fact('GPUs', vm.gpus.map(([k, n]) => `${n}× ${esc(k)}`).join(', '))}
-        ${fact('Sensor test', vm.sensor_test ? 'yes <span class="muted">(purpose=sensor-test)</span>' : '')}
+        ${fact('Labels', Object.entries(vm.labels || {}).sort().map(([k, v]) => `${esc(k)}${v ? `=${esc(v)}` : ''}`).join('<br>'))}
       </dl></div>`;
   }
 
@@ -384,7 +384,7 @@
     const d = V.data;
     const head = `<div class="pagehead"><h1>VMs</h1>
       ${d ? `<span class="muted">${esc([d.project, `every ${d.interval}s`].filter(Boolean).join(' · '))}</span>
-        <span class="spacer"></span><span class="muted small" title="When vmtop last polled">${V.state === 'running' ? 'Updated' : 'As of'} ${time(d.t)}</span>` : ''}</div>`;
+        <span class="spacer"></span><span class="muted small" title="When the VMs were last asked for">${V.state === 'running' ? 'Updated' : 'As of'} ${time(d.t)}</span>` : ''}</div>`;
     if (!d) return `<div class="page vms">${head}${banners()}</div>`;
     const e = ends(d), t = totals(d);
     const macs = d.macs.map(m => `<span class="vmac" title="${esc(m.note || `Answered at ${clock(m.asked)}`)}"><span class="dot ${m.note ? 'needs' : 'done'}"></span>${esc(m.label)}</span>`).join('');
@@ -399,7 +399,7 @@
     const g = rowGraph();
     // [key (SORTS), heading, cell, right-aligned]
     const cols = [
-      // No Where column: vmtop drops it second when room is short. The group says which Mac;
+      // No Where column: the group says which Mac;
       // a GCE VM's zone is in its tooltip and its details.
       ['name', 'Name', vm => `<span class="vname" title="${esc(vm.where)}">${esc(vm.name)}</span>${vm.notes ? ' <span class="vflag" title="See Notes">!</span>' : ''}${vm.spot ? ' <span class="vtag">spot</span>' : ''}`],
       ['owner', 'Owner', ownerCell],
@@ -413,7 +413,7 @@
       ['mem', 'Memory', vm => vm.running ? spark(vm.mem, endOf(vm, e), 'Memory', g) + (vm.pressure ? ` <span class="vtag warn">${esc(vm.pressure)}</span>` : '') : ''],
       ...(sensors ? [['sensor', 'Sensor', vm => vm.sensor_cpu.length || vm.sensor_rss != null
         ? `${spark(vm.sensor_cpu, e.sensor, 'Sensor CPU', { ...g, cores: true })} <span class="vrss" title="The sensor's resident memory">${mib(vm.sensor_rss)}</span>` : '']] : []),
-      // Since it started (vmtop's SINCE START), then what it costs an hour.
+      // Since it started, then what it costs an hour.
       ...(d.priced ? [['cost', 'Cost', vm => vm.hourly == null ? '' : `<span title="Since it started, at list price">${usd(spentBy(vm), vm.complete)}</span> <span class="vrate" title="An hour">${usd(vm.hourly, vm.complete)}/h</span>`, 'r']] : []),
     ];
     // A column given a width clips what does not fit in it.
@@ -421,7 +421,7 @@
     const heading = ([key, name, , r]) => {
       const on = sort?.col === key;
       const first = NUMERIC.has(key) ? -1 : 1;
-      const tip = !on ? `Sort by ${name}` : sort.dir === first ? `${name}: click to reverse` : `${name}: click for vmtop's order`;
+      const tip = !on ? `Sort by ${name}` : sort.dir === first ? `${name}: click to reverse` : `${name}: click for the order of their names`;
       return `<th${r ? ' class="r"' : ''}${on ? ` aria-sort="${sort.dir > 0 ? 'ascending' : 'descending'}"` : ''}${colW[key] ? ` style="width:${colW[key]}px"` : ''}>`
         + (colW[key] ? `<div class="vclip" style="width:${colW[key]}px">` : '')
         + `<button type="button" class="vsort${on ? ' on' : ''}" data-act="vm-sort" data-col="${key}" title="${esc(tip)}">${esc(name)}<i aria-hidden="true">${on ? (sort.dir > 0 ? '▲' : '▼') : ''}</i></button>`
@@ -454,15 +454,15 @@
     }
     return `<div class="page vms">${head}${banners()}${tiles}${body}
       <details class="vabout"><summary>How these are measured</summary><ul>${d.footnotes.map(f => `<li>${esc(f)}</li>`).join('')}</ul>
-        <p class="muted small">From vmtop.py, which mute runs while a page shows the VMs, and stops a few minutes after.</p>
-        <p class="muted small">Owner: a VM's owner label (lc_sensor's Terraform sets it, without a session's four hex digits here), the owner a UTM VM's name ends with, or else the account that created it, from the project's audit log, which Google keeps 400 days.</p>
-        <p class="muted small">Click a heading to sort by it (again to reverse, a third time for vmtop's order). Drag a heading's right edge to resize its column; double-click the edge to let it fit again.</p>
+        <p class="muted small">mute asks while a page shows the VMs, and stops a few minutes after.</p>
+        <p class="muted small">Owner: a VM's owner label (without a session's four hex digits here), the owner in the name of a Mac's VM, or else the account that created it, from the project's audit log, which Google keeps 400 days.</p>
+        <p class="muted small">Click a heading to sort by it (again to reverse, a third time for the order of their names). Drag a heading's right edge to resize its column; double-click the edge to let it fit again.</p>
         <p class="muted small">Drag the bottom edge of a row to make every row, and its graphs, taller; double-click the edge to go back.</p></details></div>`;
   }
 
   function status() {
     const d = V.data;
-    if (!d) return `<span class="sb">vmtop ${esc(V.state || 'starting')}</span>`;
+    if (!d) return `<span class="sb">VMs ${esc(V.state || 'starting')}</span>`;
     const t = totals(d);
     return `<span class="sb">${t.running} running</span>${d.priced ? `<span class="sb">${usd(t.hourly, t.complete)}/h</span>` : ''}<span class="sb">${time(d.t)}</span>`;
   }
@@ -470,7 +470,7 @@
   mute.register(NAME, {
     title: 'VMs',
     // No side panel of its own: the table takes the whole width.
-    side: { icon: ICON, title: 'VMs: the test VMs in Google Cloud and on the UTM Macs (g v)' },
+    side: { icon: ICON, title: 'VMs (g v)' },
     view,
     status,
     nav: 'VMs',

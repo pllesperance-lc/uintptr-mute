@@ -1,6 +1,6 @@
 """The VMs plugin's page parts, on the throwaway mute (tests/test-server, port 7710), whose
-[plugins.vms] runs tests/fake/vmtop.py, and its gcloud tests/fake/bin/gcloud (searches logged
-in <test dir>/gcloud.log). Desktop and phone; screenshots go to OUT.
+[plugins.vms] asks tests/fake/google.py (audit-log searches logged in <test dir>/audit.log) and
+runs tests/fake/vms_extra.py. Desktop and phone; screenshots go to OUT.
 
     uv run --no-project --with playwright==1.63.0 python -I tests/vms_ui.py /tmp/vms-shots [firefox]
 """
@@ -23,7 +23,7 @@ os.makedirs(OUT, exist_ok=True)
 exe = sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell"))
              + glob.glob(os.path.expanduser("~/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac*/chrome-headless-shell")))[-1]
 fails = 0
-GCLOUD_LOG = os.path.join(max(glob.glob("/tmp/mute-test.*/"), key=os.path.getmtime), "gcloud.log")
+AUDIT_LOG = os.path.join(max(glob.glob("/tmp/mute-test.*/"), key=os.path.getmtime), "audit.log")
 
 
 def set_prefs(**prefs):
@@ -76,6 +76,10 @@ with sync_playwright() as pw:
     check("button opens #/vms", page.evaluate("location.hash") == "#/vms")
     check("button is on", b.get_attribute("aria-pressed") == "true")
     rows = page.locator(".vtable tr.vm")
+    try:  # Google's VMs don't wait for the Macs', nor for the prices
+        page.wait_for_function("document.querySelectorAll('.vtable tr.vm').length === 5 && document.querySelectorAll('.vtile').length === 4", timeout=15000)
+    except PlaywrightTimeout:
+        pass  # the checks below say what was there
     check("5 VM rows", rows.count() == 5, rows.count())
     groups = page.locator(".vtable tr.vgroup").all_inner_texts()
     check("groups: Google Cloud, bender, max", len(groups) == 3 and "Google Cloud" in groups[0] and "bender" in groups[1] and "max" in groups[2], groups)
@@ -83,7 +87,7 @@ with sync_playwright() as pw:
     check("the table has the whole width: no side panel", side_hidden(page))
     check("no other activity button is on", page.locator('#activity [data-side][aria-pressed="true"]').count() == 1)
     # Cloud Monitoring is minutes late (4 here): its graphs end on its own newest point, and those of
-    # the VMs measured where they are, on the Macs or by lc_guest, on theirs.
+    # the VMs measured where they are, on the Macs or by the extra program, on theirs.
     ends = page.evaluate("""() => [...document.querySelectorAll('.vtable tr.vm')].flatMap(r => [...r.querySelectorAll('.spark svg')]
         .map(s => [r.querySelector('.vname').textContent, s.viewBox.baseVal.width - +s.querySelector('.l').getAttribute('d').split('L').pop().split(',')[0]]))""")
     check("every graph reaches its right edge, a VM's that measures itself or not",
@@ -98,6 +102,8 @@ with sync_playwright() as pw:
     check("row opens its detail", "#/vms/101" == page.evaluate("location.hash"))
     check("detail has ssh", "alice@203.0.113.10" in page.inner_text(".vmore"))
     check("detail has the sensor's memory", "96 MiB" in page.inner_text(".vmore"), page.inner_text(".vmore .vgraphs"))
+    check("detail has the VM's labels", "owner=alice-1f2e" in page.inner_text(".vmore") and "purpose=sensor-test" in page.inner_text(".vmore"))
+    check("detail: its hourly price, disk included", "$0.03/h" in page.inner_text(".vmore") and "$0.83 a day" in page.inner_text(".vmore"), page.inner_text(".vmore .vfacts"))
     check("detail has big graphs", page.locator(".vmore .spark.big").count() >= 2)
     check("detail: the owner and its label", "alice owner label alice-1f2e" in page.inner_text(".vmore"), page.inner_text(".vmore .vfacts"))
     page.screenshot(path=f"{OUT}/desk-detail.png")
@@ -151,7 +157,7 @@ with sync_playwright() as pw:
     check("columns: Debian 12 is Linux / x86_64 / Debian 12", os_cells.get("deb12-x64-alice") == ["Linux", "x86_64", "Debian 12"])
     check("columns: a UTM VM that only says Windows has no version", os_cells.get("hlk-win11-arm64") == ["Windows", "arm64", ""], os_cells.get("hlk-win11-arm64"))
     # Owner: the owner label (a session's four hex digits left out), the owner a UTM VM's name
-    # ends with, or the account that created it, from the audit log (the fake gcloud).
+    # ends with, or the account that created it, from the audit log.
     owner_cells = """() => Object.fromEntries([...document.querySelectorAll('.vtable tr.vm')].map(r =>
         [r.querySelector('.vname').textContent, [r.cells[1].innerText.trim(), r.cells[1].querySelector('[title]')?.title || '']]))"""
     try:
@@ -164,26 +170,26 @@ with sync_playwright() as pw:
     check("owner: no label, so who created it, from the audit log", owners.get("u24-arm-spot") == ["carol", "carol@example.com: created it, says the audit log"], owners.get("u24-arm-spot"))
     check("owner: a UTM VM's, from its name", owners.get("mac26-arm64-rc1-dave-0a1b") == ["dave", "dave-0a1b: from its name"], owners.get("mac26-arm64-rc1-dave-0a1b"))
     check("owner: none for a UTM VM whose name does not say", owners.get("hlk-win11-arm64") == ["", ""], owners.get("hlk-win11-arm64"))
-    searches = lambda: Path(GCLOUD_LOG).read_text().split() if os.path.exists(GCLOUD_LOG) else []
+    searches = lambda: Path(AUDIT_LOG).read_text().split() if os.path.exists(AUDIT_LOG) else []
     before = searches()
     page.wait_for_timeout(4500)  # two more polls
     check("owner: the audit log is asked only for the GCE VM without a label, and not again on each poll",
           set(before) == {"103"} and searches() == before, f"{before} -> {searches()}")
     gce = lambda: page.evaluate("""() => { const out = []; for (const r of document.querySelectorAll('.vtable tbody tr')) {
         if (r.classList.contains('vgroup') && out.length) break; if (r.classList.contains('vm')) out.push(r.querySelector('.vname').textContent); } return out; }""")
-    vmtop_order = gce()
-    check("sort: vmtop's order to begin with (by name)", len(vmtop_order) == 3, vmtop_order)
+    by_name = gce()
+    check("sort: by name to begin with", len(by_name) == 3, by_name)
     name_th = page.locator(".vtable thead th").nth(0)
     name_th.locator(".vsort").click()
     page.wait_for_timeout(200)
-    check("sort: Name, A to Z", gce() == sorted(vmtop_order) and name_th.get_attribute("aria-sort") == "ascending", gce())
+    check("sort: Name, A to Z", gce() == sorted(by_name) and name_th.get_attribute("aria-sort") == "ascending", gce())
     check("sort: the heading shows it", "▲" in name_th.inner_text())
     name_th.locator(".vsort").click()
     page.wait_for_timeout(200)
-    check("sort: Name again, Z to A", gce() == sorted(vmtop_order, reverse=True) and name_th.get_attribute("aria-sort") == "descending", gce())
+    check("sort: Name again, Z to A", gce() == sorted(by_name, reverse=True) and name_th.get_attribute("aria-sort") == "descending", gce())
     name_th.locator(".vsort").click()
     page.wait_for_timeout(200)
-    check("sort: a third time, vmtop's order", gce() == vmtop_order and name_th.get_attribute("aria-sort") is None, gce())
+    check("sort: a third time, back to the names' order", gce() == by_name and name_th.get_attribute("aria-sort") is None, gce())
     owner_th = page.locator(".vtable thead th", has_text="Owner")
     owner_th.locator(".vsort").click()
     page.wait_for_timeout(200)
@@ -191,7 +197,7 @@ with sync_playwright() as pw:
     owner_th.locator(".vsort").click()
     owner_th.locator(".vsort").click()
     page.wait_for_timeout(200)
-    check("sort: Owner, then vmtop's order", gce() == vmtop_order, gce())
+    check("sort: Owner, then the names' order", gce() == by_name, gce())
     up_th = page.locator(".vtable thead th", has_text="Up")
     up_th.locator(".vsort").click()
     page.wait_for_timeout(200)
@@ -236,9 +242,9 @@ with sync_playwright() as pw:
     page.wait_for_timeout(300)
     check("columns: double-click on the edge fits it again", abs(width(4) - w0) <= 3 and page.locator(".vtable .vclip").count() == 0, f"{w0} vs {width(4)}")
     check("columns: and sorted nothing", sorted_by() == s0)
-    up_th.locator(".vsort").click()  # back to vmtop's order for what follows
+    up_th.locator(".vsort").click()  # back to the names' order for what follows
     page.wait_for_timeout(200)
-    check("sort: back to vmtop's order", gce() == vmtop_order, gce())
+    check("sort: back to the names' order", gce() == by_name, gce())
 
     # Polling goes on while shown, at ~5 s.
     n0 = len(polls)

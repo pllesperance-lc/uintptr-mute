@@ -1,16 +1,16 @@
-"""VMs: the test VMs that lc_sensor's vmtop.py watches, in Google Cloud and on the UTM Macs.
+"""VMs: the VMs of a Google Cloud project, and those an extra program of yours adds.
 
-Loaded when mute's config has a [plugins.vms] table (see README.md here). vmtop_feed.py,
-beside this file, runs vmtop's pollers and prints one JSON line per poll. It runs only
-while a page is looking (the page asks GET /api/plugins/vms every few seconds while it
-shows the VMs) and stops `idle_minutes` after: each poll asks every UTM Mac for `top`
-and Google for metrics, which nobody needs for a view nobody has open.
+Loaded when mute's config has a [plugins.vms] table (see README.md here). feed.py, beside this
+file, asks Google and prints one JSON line per poll. It runs only while a page is looking (the
+page asks GET /api/plugins/vms every few seconds while it shows the VMs) and stops
+`idle_minutes` after: nobody needs the polls of a view nobody has open.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -21,20 +21,21 @@ from aiohttp import web
 
 HERE = Path(__file__).resolve().parent
 RETRY = 30  # seconds before a feed that died is started again
-# [plugins.vms] keys, and the defaults of the ones vmtop has none for. `ssh` does nothing any
-# more (vmtop stopped logging in to VMs on 2026-12-25), and is let through for the configs that have it.
-SETTINGS = {"vmtop": "", "project": "", "interval": 0, "all": False, "gcp": True, "utm": True, "ssh": True,
-            "ssh_keys": "", "utm_configs": [], "account": "", "credentials": "", "quota_project": "",
-            "gcloud": "", "idle_minutes": 5}
+SETTINGS = {"project": "", "interval": 10, "all": False, "gcp": True, "extra": "", "ssh_keys": "", "account": "",
+            "credentials": "", "quota_project": "", "gcloud": "", "idle_minutes": 5, "google": ""}
+# Settings from when the feed ran lc_sensor's vmtop.py: let through, and without effect.
+GONE = {"vmtop", "ssh", "utm", "utm_configs"}
 
 
 def setup(plugin: Any) -> None:
-    unknown = sorted(set(plugin.config) - set(SETTINGS))
-    if unknown:
+    given = {k: v for k, v in plugin.config.items() if k not in GONE}
+    if gone := sorted(GONE & set(plugin.config)):
+        plugin.log.info("vms: %s in [plugins.vms] does nothing any more", ", ".join(gone))
+    if unknown := sorted(set(given) - set(SETTINGS)):
         raise ValueError(f"[plugins.vms] has no setting {', '.join(unknown)}: see plugins/vms/README.md")
-    if not str(plugin.config.get("vmtop") or "").strip():
-        raise ValueError("[plugins.vms] needs vmtop: the path of lc_sensor's test/infrastructure/vms/vmtop.py")
-    feed = Feed(plugin, {**SETTINGS, **plugin.config})
+    feed = Feed(plugin, {**SETTINGS, **given})
+    if not feed.config["gcp"] and not feed.extra:
+        raise ValueError("[plugins.vms] has gcp = false and no extra program: that leaves nothing to show")
     plugin.page = {"title": "VMs"}
     plugin.route("GET", "", feed.get)
     plugin.task(feed.idle_loop)
@@ -56,35 +57,34 @@ class Feed:
         self.stopping = False
         self.stderr: list[str] = []
         self.idle = max(1.0, float(config["idle_minutes"])) * 60
+        words = shlex.split(config["extra"]) if isinstance(config["extra"], str) else map(str, config["extra"])
+        self.extra = [expand(word) for word in words]
 
     def command(self) -> list[str]:
         c = self.config
-        cmd = [sys.executable, str(HERE / "vmtop_feed.py"), "--vmtop", expand(c["vmtop"])]
-        if c["project"]:
-            cmd += ["--project", str(c["project"])]
-        if c["interval"]:
-            cmd += ["--interval", str(float(c["interval"]))]
+        cmd = [sys.executable, str(HERE / "feed.py"), "--interval", str(float(c["interval"])),
+               "--prices", str(self.plugin.state_dir / "prices.json")]
+        for key in ("project", "quota_project", "google"):
+            if c[key]:
+                cmd += [f"--{key.replace('_', '-')}", str(c[key])]
+        for key in ("ssh_keys", "gcloud"):
+            if c[key]:
+                cmd += [f"--{key.replace('_', '-')}", expand(c[key])]
         if c["all"]:
             cmd.append("--all")
-        for key in ("gcp", "utm"):
-            if not c[key]:
-                cmd.append(f"--no-{key}")
-        if c["ssh_keys"]:
-            cmd += ["--ssh-keys", expand(c["ssh_keys"])]
-        configs = [c["utm_configs"]] if isinstance(c["utm_configs"], str) else c["utm_configs"]
-        for path in configs:
-            cmd += ["--utm-config", expand(path)]
-        if c["gcloud"]:
-            cmd += ["--gcloud", expand(c["gcloud"])]
+        if not c["gcp"]:
+            cmd.append("--no-gcp")
+        if self.extra:
+            cmd += ["--extra", json.dumps(self.extra)]
         return cmd
 
     def environment(self) -> dict[str, str]:
         """mute's own, with what the config says of gcloud's account and credentials."""
         env = dict(os.environ)
-        for key, var in (("account", "CLOUDSDK_CORE_ACCOUNT"), ("credentials", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"),
-                         ("quota_project", "GCPVMS_QUOTA_PROJECT")):
-            if self.config[key]:
-                env[var] = expand(self.config[key]) if key == "credentials" else str(self.config[key])
+        if self.config["account"]:
+            env["CLOUDSDK_CORE_ACCOUNT"] = str(self.config["account"])
+        if self.config["credentials"]:
+            env["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] = expand(self.config["credentials"])
         return env
 
     async def get(self, request: web.Request) -> web.Response:
@@ -104,12 +104,12 @@ class Feed:
                                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                         env=self.environment(), limit=16 * 1024 * 1024)
         except OSError as e:
-            self.error = f"Could not start vmtop_feed.py: {e}"
+            self.error = f"Could not start feed.py: {e}"
             self.retry_at = time.monotonic() + RETRY
             self.log.warning("vms: %s", self.error)
             return
         self.proc = proc
-        self.log.info("vms: feed started (pid %d), for %s", proc.pid, self.config["vmtop"])
+        self.log.info("vms: feed started (pid %d)", proc.pid)
         asyncio.create_task(self.follow(proc))
 
     async def follow(self, proc: asyncio.subprocess.Process) -> None:
@@ -145,7 +145,7 @@ class Feed:
             self.log.info("vms: feed stopped")
             return
         last = self.stderr[-1] if self.stderr else ""
-        self.error = f"vmtop stopped (exit status {code})" + (f": {last}" if last else "")
+        self.error = f"The feed stopped (exit status {code})" + (f": {last}" if last else "")
         self.retry_at = time.monotonic() + RETRY
         self.log.warning("vms: %s; trying again in %ds if a page still looks", self.error, RETRY)
 
@@ -155,7 +155,7 @@ class Feed:
             return
         self.stopping = True
         self.log.info("vms: stopping the feed: %s", why)
-        proc.terminate()  # it deletes the UTM subscriptions it holds on its way out
+        proc.terminate()  # it has its extra program stop first
         try:
             await asyncio.wait_for(proc.wait(), 10)
         except asyncio.TimeoutError:

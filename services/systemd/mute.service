@@ -30,8 +30,7 @@ RestartSec=10
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # ubw's agent, as the login profile sets it: the user manager's is gcr's, without
 # the keys. Sessions get it from the profile anyway; this is for what the server
-# runs itself: SSH to other computers, git fetch for a new worktree, the VMs
-# plugin's SSH to the VMs.
+# runs itself: SSH to other computers, git fetch for a new worktree.
 Environment=SSH_AUTH_SOCK=%h/.local/share/ubw/ubw.sock
 # A service's soft limit of open files is 1024, which the sessions would inherit
 # (a build or an agent soon runs out); a terminal gives its shells 524288, the

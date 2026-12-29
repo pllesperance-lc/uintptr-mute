@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 """A stand-in for gcloud on the test server ([plugins.vms] gcloud, and first in its PATH), so
-nothing there reaches Google. It answers only `logging read`, the audit-log search
-plugins/vms/vmtop_feed.py makes for a GCE VM without an owner label: instance 103 (the fake
-vmtop's spot VM) was created by carol@example.com, and no other instance is in the log. Each
-search is logged, one instance id a line, in $FAKE_GCLOUD_LOG."""
+nothing there reaches Google: it gives the access token tests/fake/google.py takes, or the one in
+the file $FAKE_GCLOUD_TOKEN names (an empty file: not signed in), and its project."""
 import os
-import re
 import sys
-
-CREATORS = {"103": "carol@example.com"}
+from pathlib import Path
 
 args = sys.argv[1:]
-if args[:2] != ["logging", "read"] or len(args) < 3:
+if args == ["auth", "print-access-token"]:
+    file = os.environ.get("FAKE_GCLOUD_TOKEN")
+    token = Path(file).read_text().strip() if file else "fake-token"
+    if not token:
+        print("ERROR: (gcloud.auth.print-access-token) There was a problem refreshing your current auth tokens\n"
+              "Please run:\n\n  $ gcloud auth login\n\nto obtain new credentials.", file=sys.stderr)
+        sys.exit(1)
+    print(token)
+elif args == ["config", "get-value", "project"]:
+    print("fake-project")
+else:
     print(f"ERROR: (gcloud) the fake gcloud does not do: {' '.join(args)}", file=sys.stderr)
     sys.exit(1)
-m = re.search(r'resource\.labels\.instance_id="([0-9]+)"', args[2])
-if not m or "--format=value(protoPayload.authenticationInfo.principalEmail)" not in args:
-    print("ERROR: (gcloud.logging.read) the fake gcloud only finds a VM's creator", file=sys.stderr)
-    sys.exit(1)
-if os.environ.get("FAKE_GCLOUD_LOG"):
-    with open(os.environ["FAKE_GCLOUD_LOG"], "a") as log:
-        log.write(m[1] + "\n")
-if m[1] in CREATORS:
-    print(CREATORS[m[1]])

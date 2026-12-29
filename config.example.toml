@@ -50,10 +50,10 @@ hooks = true
 # deb = "deb"                    # name = "ssh host" (a ~/.ssh/config name or user@host)
 
 # Plugins: each loads only when its table is here (enabled = false keeps it off).
-# The VMs view: the test VMs lc_sensor's vmtop.py watches. Every setting: plugins/vms/README.md
+# The VMs view: a Google Cloud project's VMs, through gcloud's login. Every setting: plugins/vms/README.md
 # [plugins.vms]
-# vmtop = "~/lc_sensor/test/infrastructure/vms/vmtop.py"
-# project = "lc-developers"
+# project = "my-project"
+# extra = ""            # a program of yours that adds VMs, or what it knows of these
 # account = ""          # gcloud account (default: the active one)
 # ssh_keys = ""         # your public keys (default: ~/.ssh/*.pub)
 

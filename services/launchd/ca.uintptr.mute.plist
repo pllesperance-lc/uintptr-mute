@@ -25,8 +25,8 @@
 
          SSH_AUTH_SOCK is ubw's agent, as the login profile sets it: launchd's
          own is Apple's ssh-agent, without the keys. Sessions get it from the
-         profile anyway; this is for what the server runs itself, such as the
-         VMs plugin's SSH to the VMs. -->
+         profile anyway; this is for what the server runs itself, such as SSH
+         to other computers. -->
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>

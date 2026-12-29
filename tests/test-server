@@ -29,13 +29,16 @@ quiet_start = ""
 quiet_end = ""
 public_url = "http://penguin.test:7710"
 [plugins.vms]
-# tests/fake/vmtop.py: made-up VMs; nothing reaches Google, the Macs or SSH.
-vmtop = "$here/fake/vmtop.py"
+# tests/fake/google.py (port 7797) and tests/fake/vms_extra.py: made-up VMs; nothing reaches
+# Google or a Mac. Audit-log searches are logged in $dir/audit.log.
+google = "http://127.0.0.1:7797"
+extra = "$here/fake/vms_extra.py"
 interval = 2
 idle_minutes = 1
 gcloud = "$here/fake/bin/gcloud"
 ssh_keys = "$dir/*.pub"
-# Does nothing any more; configs written when it did must still load.
+# These do nothing any more; configs written when they did must still load.
+vmtop = "/nowhere/vmtop.py"
 ssh = false
 [plugins.slack]
 # tests/fake/slackntfy.py: made-up conversations; nothing reaches Slack. A message dropped
@@ -58,6 +61,8 @@ printf 'ssh-ed25519 ALICEKEY alice@laptop\n' > "$dir/alice.pub"
 mkdir -p "$dir/gh-runs" "$dir/gh-prs" "$dir/slack-inbox" && printf '[fake]\ninbox = "%s"\nmarks = "%s"\n' "$dir/slack-inbox" "$dir/slack-marks.jsonl" > "$dir/slackntfy.toml"
 python3 -I "$here/fake/ntfy_mock.py" 7799 "$dir/pushed.log" &
 mock=$!
+python3 -I "$here/fake/google.py" 7797 "$dir/audit.log" &
+mock="$mock $!"
 trap 'kill $mock 2>/dev/null' EXIT INT TERM
 echo "test state in $dir (fake pushes: $dir/pushed.log)"
-PATH="$here/fake/bin:$PATH" FAKE_GH_RUNS="$dir/gh-runs" FAKE_GH_PRS="$dir/gh-prs" FAKE_GCLOUD_LOG="$dir/gcloud.log" FAKE_SSH_HOME="$dir/far" "$here/../server.py" --port 7710 --state "$dir/state" --config "$dir/config.toml"
+PATH="$here/fake/bin:$PATH" FAKE_GH_RUNS="$dir/gh-runs" FAKE_GH_PRS="$dir/gh-prs" FAKE_SSH_HOME="$dir/far" "$here/../server.py" --port 7710 --state "$dir/state" --config "$dir/config.toml"

@@ -358,8 +358,7 @@ A plugin adds a part to mute that not everyone needs: the VMs view is one. A plu
 
 ```toml
 [plugins.vms]
-vmtop = "~/lc_sensor/test/infrastructure/vms/vmtop.py"
-project = "lc-developers"
+project = "my-project"
 ```
 
 mute reads two keys of the table itself:
@@ -370,7 +369,7 @@ The other keys are the plugin's own. A plugin that fails to load is left out: mu
 
 | Plugin | |
 |---|---|
-| `vms` | the test VMs that lc_sensor's `vmtop.py` watches, in Google Cloud and on the UTM Macs: [plugins/vms/README.md](../plugins/vms/README.md) |
+| `vms` | a Google Cloud project's VMs, with their graphs and what they cost, and those a program of yours adds: [plugins/vms/README.md](../plugins/vms/README.md) |
 | `slack` | what `slackntfy --monitor` shows: every Slack conversation, live, with threads; it never posts, and Mark read marks conversations read in Slack: [plugins/slack/README.md](../plugins/slack/README.md) |
 
 ### Writing one
@@ -422,7 +421,7 @@ The server logs to `state/mute.log` (rotated at 5 MB, three old files kept) and 
 - `bin/mute-dtach`: a Python stand-in for dtach, used on other computers.
 - `plugins/`: plugins, each loaded only when the config names it; `plugins/vms` is the VMs view, `plugins/slack` the Slack one.
 - `services/`: running mute as a service. `install.py` installs one from the templates: `launchd/ca.uintptr.mute.plist` (the macOS LaunchAgent) with `launchd/run`, which it starts, and `systemd/mute.service` (the Linux user service).
-- `tests/`: a throwaway test server (port 7710, fake ntfy, fake vmtop, fake ssh), a throwaway Linux computer in Docker (`linux-box`), and the scripts that drive them; see `CLAUDE.md`.
+- `tests/`: a throwaway test server (port 7710, fake ntfy, fake Google Cloud, fake ssh), a throwaway Linux computer in Docker (`linux-box`), and the scripts that drive them; see `CLAUDE.md`.
 - `docs/`: this guide, and the pictures. `tests/readme_shots.py` takes them again, after a change to the page:
 
   ```sh
