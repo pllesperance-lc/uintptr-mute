@@ -6,7 +6,8 @@ It starts a mute of its own on port 7718, never the real one or the test server,
 home folder in a fresh /tmp/mute-readme.XXXXXX: git repos there (`~/ledger`, a worktree of it,
 `~/ledger-docs`, `~/ledger-ios`), a neutral shell prompt, and a `gh` that answers only for the
 made-up repos `acme/ledger` and `acme/ledger-docs` (canned pull requests and runs; nothing
-reaches GitHub). No ntfy (pushes go to `true`), no plugins, no other computers. Nothing of the real home folder shows.
+reaches GitHub). No ntfy (pushes go nowhere), no plugins. The other computers in the
+Explorer's picture are folders of that temporary one (tests/fake/ssh). Nothing real shows.
 
 The agents are `demo-agent`, written into that home folder: it prints a made-up Claude
 conversation, reports through mute's real hooks (`bin/mute-hook`), and waits for the answer
@@ -132,7 +133,7 @@ SCENES = {
         + text("The delivery loop drops a webhook after the first failed POST. I'll queue\n"
                "failures with backoff (1, 4 and 16 minutes) and move them to a dead-letter\n"
                "table after the third try.")
-        + tool("Update", "ledger/webhooks/deliver.py", "Updated with 41 additions and 6 removals")
+        + tool("Update", "ledger/webhooks/deliver.py", "Updated with 19 additions and 7 removals")
         + tool("Write", "migrations/0042_webhook_dead_letters.sql", "Wrote 18 lines")
         + text("The retry queue is in place. I'd like to run the webhook tests before\n"
                "pushing; they use the local Postgres and take about a minute."),
@@ -200,13 +201,126 @@ SCENES = {
 }
 
 
+# What `webhooks` changed, for the pictures of the changes and of a file: the code before, and after.
+DELIVER_BEFORE = '''"""Send a webhook to its endpoint."""
+import httpx
+
+from ledger.webhooks.sign import sign
+
+TIMEOUT = 10
+
+
+def deliver(hook, event):
+    """Post an event once. A failure is logged and forgotten."""
+    body = event.to_json()
+    headers = {"X-Ledger-Signature": sign(body, hook.secret)}
+    answer = httpx.post(hook.url, content=body, headers=headers, timeout=TIMEOUT)
+    if answer.is_error:
+        hook.log(f"{event.id}: {answer.status_code}")
+    return answer.is_success
+'''
+
+DELIVER = '''"""Send a webhook to its endpoint, and try again when it fails."""
+from datetime import timedelta
+
+import httpx
+
+from ledger.webhooks import dead_letters, queue
+from ledger.webhooks.sign import sign
+
+TIMEOUT = 10
+RETRIES = (timedelta(minutes=1), timedelta(minutes=4), timedelta(minutes=16))
+
+
+def deliver(hook, event, attempt=0):
+    """Post an event. A failure is queued again, then kept as a dead letter."""
+    body = event.to_json()
+    headers = {"X-Ledger-Signature": sign(body, hook.secret)}
+    try:
+        answer = httpx.post(hook.url, content=body, headers=headers, timeout=TIMEOUT)
+        if answer.is_success:
+            return True
+        reason = f"HTTP {answer.status_code}"
+    except httpx.TransportError as error:
+        reason = type(error).__name__
+    if attempt < len(RETRIES):
+        queue.later(RETRIES[attempt], deliver, hook, event, attempt + 1)
+    else:
+        dead_letters.keep(hook, event, reason)
+    return False
+'''
+
+SIGN = '''import hashlib
+import hmac
+
+
+def sign(body, secret):
+    return hmac.new(secret, body, hashlib.sha256).hexdigest()
+'''
+
+DEAD_LETTERS = '''"""Webhooks that failed four times, kept for a look and a replay."""
+from ledger.db import table
+
+webhook_dead_letters = table("webhook_dead_letters")
+
+
+def keep(hook, event, reason):
+    webhook_dead_letters.insert(hook=hook.id, event=event.id, reason=reason)
+
+
+def replay(hook):
+    for letter in webhook_dead_letters.where(hook=hook.id):
+        yield letter.event
+'''
+
+TEST_RETRIES = '''from ledger.webhooks import deliver
+
+
+def test_a_failure_is_tried_again(hook, event, clock):
+    hook.answers(500, 500, 200)
+    deliver.deliver(hook, event)
+    clock.forward(minutes=5)
+    assert hook.received == [event.id] * 3
+
+
+def test_the_fourth_failure_is_a_dead_letter(hook, event, clock):
+    hook.answers(500)
+    deliver.deliver(hook, event)
+    clock.forward(hours=1)
+    assert [x.event for x in hook.dead_letters()] == [event.id]
+'''
+
+MIGRATION = """-- Webhooks that failed four times.
+BEGIN;
+
+CREATE TABLE webhook_dead_letters (
+    id         bigserial PRIMARY KEY,
+    hook       bigint NOT NULL REFERENCES webhooks (id) ON DELETE CASCADE,
+    event      uuid NOT NULL,
+    reason     text NOT NULL,
+    failed_at  timestamptz NOT NULL DEFAULT now(),
+    replayed   timestamptz
+);
+
+CREATE INDEX webhook_dead_letters_hook
+    ON webhook_dead_letters (hook, failed_at DESC);
+
+COMMENT ON TABLE webhook_dead_letters IS 'Kept until replayed';
+
+COMMIT;
+"""
+
+
 def run(*args, cwd=None):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+SAM = ["-c", "user.name=Sam Rivera", "-c", "user.email=sam@example.invalid", "-c", "commit.gpgsign=false"]
+
+
 def git_repo(folder, branch, origin, files):
     folder.mkdir(parents=True)
-    env = ["-c", "user.name=Sam Rivera", "-c", "user.email=sam@example.invalid"]
+    env = SAM
     run("git", "-C", folder, "init", "-q", "-b", "main")
     for msg, content in files:
         for name, body in content.items():
@@ -219,6 +333,19 @@ def git_repo(folder, branch, origin, files):
         run("git", "-C", folder, *env, "commit", "-q", "--allow-empty", "-m", f"Start {branch}")
     if origin:
         run("git", "-C", folder, "remote", "add", "origin", f"https://github.com/{origin}.git")
+    return run("git", "-C", folder, "rev-parse", "HEAD")
+
+
+def webhooks_work(folder):
+    """The branch the session `webhooks` is on: a commit, then what it has not committed yet."""
+    hooks = folder / "ledger/webhooks"
+    (hooks / "queue.py").write_text("def later(delay, call, *args):\n    ...\n")
+    run("git", "-C", folder, "add", "-A")
+    run("git", "-C", folder, *SAM, "commit", "-q", "-m", "A queue for later deliveries")
+    for name, body in {"ledger/webhooks/deliver.py": DELIVER, "ledger/webhooks/dead_letters.py": DEAD_LETTERS,
+                       "migrations/0042_webhook_dead_letters.sql": MIGRATION, "tests/webhooks/test_retries.py": TEST_RETRIES}.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(body)
     return run("git", "-C", folder, "rev-parse", "HEAD")
 
 
@@ -260,8 +387,16 @@ def make_world():
         'PATH="$HOME/.local/bin:$PATH"\n')  # Debian's /etc/profile resets PATH
     ledger_files = [("Initial commit", {"README.md": "# ledger\n", "ledger/__init__.py": "",
                                         "ledger/webhooks/deliver.py": "def deliver(hook):\n    ...\n"}),
-                    ("Sign webhook payloads", {"ledger/webhooks/sign.py": "def sign(body):\n    ...\n"})]
-    head = git_repo(HOME / "ledger", "retry-webhooks", "acme/ledger", ledger_files)
+                    ("Sign webhook payloads", {"ledger/webhooks/sign.py": SIGN}),
+                    ("Log failed deliveries", {
+                        "ledger/webhooks/deliver.py": DELIVER_BEFORE, "ledger/webhooks/__init__.py": "",
+                        "ledger/db.py": "def table(name):\n    ...\n", "ledger/invoices/__init__.py": "",
+                        "ledger/invoices/totals.py": "def total(lines):\n    ...\n",
+                        "tests/conftest.py": "import pytest\n", "tests/test_invoices.py": "",
+                        "CHANGELOG.md": "# Changelog\n\n## 3.0.4\n\n- Fixed the export timeout\n",
+                        "pyproject.toml": '[project]\nname = "ledger"\nversion = "3.0.4"\n'})]
+    git_repo(HOME / "ledger", "retry-webhooks", "acme/ledger", ledger_files)
+    head = webhooks_work(HOME / "ledger")
     wt = HOME / "ledger-worktrees/fix-rounding"
     wt.parent.mkdir()
     run("git", "-C", HOME / "ledger", "worktree", "add", "-q", "-b", "fix-rounding", wt, "main")
@@ -275,7 +410,13 @@ def make_world():
     canned_pr("acme/ledger-docs", "webhook-retries", 85, "Webhook retries and dead letters", [("build", "pass"), ("links", "pass")],
               review="CHANGES_REQUESTED")
     # A push_url nothing listens on: the bell's "Push to my phone" switch shows on, and nothing is sent anywhere.
-    (TMP / "config.toml").write_text(f'[projects]\ndefault_folder = "{HOME}"\n[ntfy]\npush_url = "http://127.0.0.1:9/phone"\n')
+    # The other computers of the Explorer's picture: folders here, through tests/fake/ssh.
+    ssh = TMP / "fakebin/far-ssh"
+    ssh.write_text("#!/bin/sh\ncase \"$*\" in " + " ".join(f"*{h}*) h={h};;" for h in FAR)
+                   + f" *) exit 255;; esac\nFAKE_SSH_HOME={TMP}/$h exec {ROOT}/tests/fake/ssh \"$@\"\n")
+    ssh.chmod(0o755)
+    (TMP / "config.toml").write_text(f'[projects]\ndefault_folder = "{HOME}"\n[ntfy]\npush_url = "http://127.0.0.1:9/phone"\n'
+                                     f'[remote]\nssh = "{ssh}"\ndir = ".mute-far"\nclaude_version = "none"\npython = "managed"\n')
 
 
 # --- talking to it -------------------------------------------------------------------------
@@ -320,9 +461,9 @@ def hook(sid, name, ev):
     time.sleep(0.05)
 
 
-def session(name, project, cwd):
+def session(name, project, cwd, scene=None):
     """A session running demo-agent with its scene; its Claude has started and been asked."""
-    scene = SCENES[name]
+    scene = scene or SCENES[name]
     CIDS[name], CWDS[name] = str(uuid.uuid4()), str(cwd)
     transcript = SCENE_DIR / f"{name}.jsonl"
     lines = [{"type": "user", "message": {"role": "user", "content": scene["prompt"]}}]
@@ -331,7 +472,7 @@ def session(name, project, cwd):
     transcript.write_text("".join(json.dumps(x) + "\n" for x in lines))
     (SCENE_DIR / f"{name}.json").write_text(json.dumps({**scene, "cid": CIDS[name], "transcript": str(transcript)}))
     sid = call("POST", "/api/sessions", {"name": name, "project": project, "cwd": str(cwd),
-                                         "command": f"demo-agent {name}"})["id"]
+                                         "command": f"demo-agent '{name}'"})["id"]
     time.sleep(0.3)
     hook(sid, name, {"hook_event_name": "SessionStart", "source": "startup"})
     hook(sid, name, {"hook_event_name": "UserPromptSubmit", "prompt": scene["prompt"]})
@@ -339,6 +480,7 @@ def session(name, project, cwd):
 
 
 def populate():
+    call("PATCH", "/api/here", {"name": "devbox"})
     p = {}
     p["ledger"] = call("POST", "/api/projects", {"name": "Ledger 3.1", "repo": str(HOME / "ledger")})["id"]
     p["rounding"] = call("POST", "/api/projects", {"name": "Rounding fix", "repo": str(HOME / "ledger-worktrees/fix-rounding"),
@@ -390,6 +532,97 @@ def populate():
               review="APPROVED")
     call("POST", f"/api/projects/{p['rounding']}/refresh")
     return p, s
+
+
+# The Explorer's picture: somebody's projects, at work and at home, on three computers. A project's
+# colour, whether it is folded, and what is in it: projects, or (name, kind, age in seconds).
+FAR = ("studio", "attic")
+M, H, DAY = 60, 3600, 86400
+RED, ORANGE, YELLOW, GREEN, TEAL, SKY, PURPLE = "#EF5350", "#FF7043", "#FFCA28", "#66BB6A", "#26A69A", "#29B6F6", "#AB47BC"
+TREE = {
+    "": [("recipes 🍜", RED, True, [("import", "shell", 3 * DAY)]),
+         ("garden 🌱", GREEN, True, [("watering", "shell", 5 * DAY)]),
+         ("band site 🎸", "", True, [("tour dates", "seen", 7 * H)]),
+         ("work 💼", "", False, [
+             ("docs site 📚", TEAL, True, [("docs", "working", 40)]),
+             ("ledger 🧾", PURPLE, False, [("webhooks", "needs", 2 * M), ("rounding", "waiting", 14 * M), ("ledger", "shell", 2 * DAY)]),
+             ("ios app 📱", "", False, [("crash triage", "done", 6 * M), ("simulator", "shell", 19 * H + 8 * M)]),
+             ("design tokens 🎨", YELLOW, True, [("palette", "shell", DAY)]),
+             ("load tests 🐘", "", True, [("k6", "shell", DAY)])]),
+         ("home lights 💡", ORANGE, True, [("hallway", "shell", 4 * DAY)]),
+         ("telescope 🔭", SKY, True, [("tracking", "done", 25 * M)]),
+         ("sandbox 🧪", "", True, [("scratch", "shell", 9 * H)])],
+    "studio": [("photo archive 📷", "", True, [("dedupe", "shell", DAY)]),
+               ("renders 🎬", YELLOW, False, [("night batch", "shell", 3 * H + 12 * M)])],
+    "attic": [("weather station ⛅", SKY, True, [("logger", "shell", 6 * DAY)])],
+}
+
+
+def tree_world():
+    """In place of the first projects. Returns each session's age."""
+    now = call("GET", "/api/state")
+    for s in now["sessions"]:
+        call("DELETE", f"/api/sessions/{s['id']}")
+    for p in now["projects"]:
+        call("DELETE", f"/api/projects/{p['id']}")
+    ages, folds = {}, {}
+
+    def grow(nodes, host, parent=""):
+        for name, color, shut, inside in nodes:
+            pid = call("POST", "/api/projects", {"name": name, "color": color, "parent": parent, **({"host": host} if host else {})})["id"]
+            folds[pid] = shut
+            if isinstance(inside[0][2], bool):
+                grow(inside, host, pid)
+                continue
+            for label, kind, age in inside:
+                if kind == "shell":
+                    sid = call("POST", "/api/sessions", {"name": label, "project": pid, "command": "", **({"host": host} if host else {})})["id"]
+                else:
+                    sid = session(label, pid, HOME, {"prompt": label, "screen": ""})
+                    if kind == "needs":
+                        hook(sid, label, {"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "pytest"}})
+                    elif kind in ("done", "seen", "waiting"):
+                        hook(sid, label, {"hook_event_name": "Stop", "last_assistant_message": "Done."})
+                    if kind == "seen":
+                        call("PATCH", f"/api/sessions/{sid}", {"seen": True})
+                    if kind == "waiting":
+                        call("PATCH", f"/api/sessions/{sid}", {"pin": {"bucket": "waiting", "reason": "CI"}, "seen": True})
+                ages[sid] = age
+
+    grow(TREE[""], "")
+    for host in FAR:
+        call("POST", "/api/hosts", {"ssh": host, "name": host})
+    for _ in range(240):
+        if sum(h["state"] == "online" for h in call("GET", "/api/state")["hosts"]) == len(FAR):
+            break
+        time.sleep(0.5)
+    else:
+        sys.exit("the made-up computers did not come up")
+    for host in FAR:
+        grow(TREE[host], host)
+    call("PATCH", "/api/folds", {"projects": folds})
+    time.sleep(2)
+    return ages
+
+
+def tree_shot(ages):
+    """The Explorer alone, close up."""
+    errors = []
+    with sync_playwright() as pw:
+        br = chromium(pw)
+        page = br.new_context(viewport={"width": 1280, "height": 1300}, device_scale_factor=3).new_page()
+        page.on("pageerror", lambda e: errors.append(f"tree pageerror: {e}"))
+        page.goto(f"{U}/#/projects")
+        page.wait_for_timeout(1500)
+        page.mouse.move(900, 1200)
+        # They all started a moment ago: older, as they would be.
+        page.evaluate("ages => { for (const s of S.sessions) if (ages[s.id]) s.since = s.created = S.now - ages[s.id]; render(); }", ages)
+        first, last = page.locator("#side .tsec.host").first.bounding_box(), page.locator("#side .trow:visible").last.bounding_box()
+        side = page.locator("#side").bounding_box()
+        page.screenshot(path=str(OUT / "explorer.png"), clip={"x": side["x"], "y": first["y"], "width": side["width"], "height": last["y"] + last["height"] + 10 - first["y"]})
+        print("wrote", OUT / "explorer.png")
+        br.close()
+    return errors
 
 
 # --- pictures ------------------------------------------------------------------------------
@@ -469,6 +702,21 @@ def shots(p, s):
         shoot("inbox", f"#/inbox/{s['triage']}")
         shoot("project", f"#/project/{p['rounding']}", 1500, until="#view .card:has(.cardhead b:text-is('Sessions'))")
         shoot("bell", "#/projects", 1200, lambda: page.click("#bell"))
+
+        def diff():
+            page.locator("#view .chrow", has_text="deliver.py").first.click()
+            page.wait_for_timeout(1200)
+            page.locator("#view .card.changes").first.evaluate("e => e.scrollIntoView({block: 'start'})")
+
+        def files():
+            page.locator('#activity [data-side="files"]').click()
+            page.wait_for_timeout(700)
+            page.locator("#side").get_by_text("ledger", exact=True).last.click()
+            page.wait_for_timeout(700)
+            page.locator("#side").get_by_text("webhooks", exact=True).first.click()
+        shoot("changes", f"#/project/{p['ledger']}", 2500, diff)
+        shoot("files", f"#/file/{p['ledger']}/{str(HOME / 'ledger/ledger/webhooks/deliver.py').replace('/', '%2F')}", 2500, files)
+        page.locator('#activity [data-side="explorer"]').click()
         ctx.close()
 
         ctx = br.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
@@ -535,11 +783,13 @@ def main():
     try:
         p, s = populate()
         time.sleep(2)
-        errors = shots(p, s)
+        errors = shots(p, s) + tree_shot(tree_world())
         print("\n".join(errors) or "no page errors")
     finally:
         for sess in call("GET", "/api/state")["sessions"]:
             call("DELETE", f"/api/sessions/{sess['id']}")
+        for h in call("GET", "/api/state")["hosts"]:
+            call("DELETE", f"/api/hosts/{h['name']}")
         proc.terminate()
         proc.wait(10)
 

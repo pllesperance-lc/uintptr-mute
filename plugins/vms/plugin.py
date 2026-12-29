@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 RETRY = 30  # seconds before a feed that died is started again
 SETTINGS = {"project": "", "interval": 10, "all": False, "gcp": True, "extra": "", "ssh_keys": "", "account": "",
             "credentials": "", "quota_project": "", "gcloud": "", "idle_minutes": 5, "google": ""}
-# Settings from when the feed ran lc_sensor's vmtop.py: let through, and without effect.
+# Settings from when the feed ran vmtop.py: let through, and without effect.
 GONE = {"vmtop", "ssh", "utm", "utm_configs"}
 
 

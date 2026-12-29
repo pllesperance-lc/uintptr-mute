@@ -26,6 +26,22 @@ Claude Code reports to mute through its hooks, and opencode (2.x) through a plug
 
 ## A tour
 
+<img src="docs/explorer.png" align="right" width="320" alt="The Explorer, close up: projects with colours and emoji, some folded, some open on their sub-projects and sessions, on three computers">
+
+**The Explorer.** Projects inside projects, each with its sessions, on every computer you use. Give them colours and emoji, fold them, drag them around.
+
+- **✦ is an agent**, and its colour says how it is doing:
+  - amber needs you,
+  - blue is working,
+  - lilac waits on something outside,
+  - green has finished; its dot says you haven't looked yet.
+- **`>_` is a shell.**
+- **An amber number** counts what needs you in there.
+- **A folded project** keeps a dot for what is going on inside.
+- **Other computers** come after this one, with a green dot while they are connected.
+
+<br clear="all">
+
 **A session inside its project.** The terminal sits under the project's pull request, its checks and its latest build; what the agent asks shows in a bar under it.
 
 ![A Claude session open inside its project's page: the project's pull request, checks and latest build at the top, the terminal under them, and the permission it asks for in a bar under the terminal](docs/session.png)
@@ -33,6 +49,14 @@ Claude Code reports to mute through its hooks, and opencode (2.x) through a plug
 **The Inbox.** Everything waiting on you, one decision at a time.
 
 ![The Inbox: decisions waiting on you (a question, a permission), a finished turn to review, and Claude's question open beside them with its three answers](docs/inbox.png)
+
+**What a session changed**, file by file, with the diffs: a review without leaving the page.
+
+![The Changes card of a project's page: four files, one of them open on its diff](docs/changes.png)
+
+**Its files**, to read: the tree says what changed, and a path an agent prints in its terminal opens here.
+
+![A file open in the page, its code in colours, beside the project's files with the new and changed ones marked](docs/files.png)
 
 **A project.** Where it works (here a git worktree: one folder per branch), its pull request, its sessions.
 
@@ -57,3 +81,7 @@ Claude Code reports to mute through its hooks, and opencode (2.x) through a plug
 - [notifications](docs/guide.md#notifications), [plugins](docs/guide.md#plugins) and [logs](docs/guide.md#logs).
 
 The pictures show made-up projects. `tests/readme_shots.py` takes them.
+
+## License
+
+[MIT](LICENSE). xterm.js (MIT) and highlight.js (BSD) come with it, in `static/vendor`.

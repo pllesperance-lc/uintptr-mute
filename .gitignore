@@ -3,3 +3,5 @@
 # Folders the live tests work in (inside the repo, so Claude already trusts them)
 /tests/tmp/
 __pycache__/
+# Notes for the agents that are private: servers, computers, topics
+/CLAUDE.local.md

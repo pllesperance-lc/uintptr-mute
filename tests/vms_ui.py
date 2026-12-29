@@ -82,8 +82,8 @@ with sync_playwright() as pw:
         pass  # the checks below say what was there
     check("5 VM rows", rows.count() == 5, rows.count())
     groups = page.locator(".vtable tr.vgroup").all_inner_texts()
-    check("groups: Google Cloud, bender, max", len(groups) == 3 and "Google Cloud" in groups[0] and "bender" in groups[1] and "max" in groups[2], groups)
-    check("max not answering note", "is the Mac asleep" in page.inner_text(".vms"))
+    check("groups: Google Cloud, mini, air", len(groups) == 3 and "Google Cloud" in groups[0] and "mini" in groups[1] and "air" in groups[2], groups)
+    check("air not answering note", "is the Mac asleep" in page.inner_text(".vms"))
     check("the table has the whole width: no side panel", side_hidden(page))
     check("no other activity button is on", page.locator('#activity [data-side][aria-pressed="true"]').count() == 1)
     # Cloud Monitoring is minutes late (4 here): its graphs end on its own newest point, and those of
@@ -155,7 +155,7 @@ with sync_playwright() as pw:
         [r.querySelector('.vname').textContent, [...r.cells].slice(2, 5).map(c => c.innerText.trim())]))""")
     check("columns: Windows Server 2025 is Windows / x86_64 / Server 2025", os_cells.get("w2025-x64-bob") == ["Windows", "x86_64", "Server 2025"], os_cells)
     check("columns: Debian 12 is Linux / x86_64 / Debian 12", os_cells.get("deb12-x64-alice") == ["Linux", "x86_64", "Debian 12"])
-    check("columns: a UTM VM that only says Windows has no version", os_cells.get("hlk-win11-arm64") == ["Windows", "arm64", ""], os_cells.get("hlk-win11-arm64"))
+    check("columns: a UTM VM that only says Windows has no version", os_cells.get("win11-arm64") == ["Windows", "arm64", ""], os_cells.get("win11-arm64"))
     # Owner: the owner label (a session's four hex digits left out), the owner a UTM VM's name
     # ends with, or the account that created it, from the audit log.
     owner_cells = """() => Object.fromEntries([...document.querySelectorAll('.vtable tr.vm')].map(r =>
@@ -169,7 +169,7 @@ with sync_playwright() as pw:
     check("owner: a label without a session", owners.get("w2025-x64-bob", [""])[0] == "bob", owners.get("w2025-x64-bob"))
     check("owner: no label, so who created it, from the audit log", owners.get("u24-arm-spot") == ["carol", "carol@example.com: created it, says the audit log"], owners.get("u24-arm-spot"))
     check("owner: a UTM VM's, from its name", owners.get("mac26-arm64-rc1-dave-0a1b") == ["dave", "dave-0a1b: from its name"], owners.get("mac26-arm64-rc1-dave-0a1b"))
-    check("owner: none for a UTM VM whose name does not say", owners.get("hlk-win11-arm64") == ["", ""], owners.get("hlk-win11-arm64"))
+    check("owner: none for a UTM VM whose name does not say", owners.get("win11-arm64") == ["", ""], owners.get("win11-arm64"))
     searches = lambda: Path(AUDIT_LOG).read_text().split() if os.path.exists(AUDIT_LOG) else []
     before = searches()
     page.wait_for_timeout(4500)  # two more polls

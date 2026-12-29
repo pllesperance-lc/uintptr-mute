@@ -70,7 +70,7 @@
   const spentBy = vm => vm.hourly != null && upSecs(vm) != null ? vm.hourly * upSecs(vm) / 3600 : null;
   const whereText = vm => vm.utm ? vm.where.replace(/^utm:/, '') : vm.where;
 
-  // Who a VM is for: its owner label ("maxime" for maxime-b183, a session's), the owner the extra
+  // Who a VM is for: its owner label ("dave" for dave-0a1b, a session's), the owner the extra
   // program reads in the name of a VM of its own, or else the account that created it, from the
   // audit log.
   const OWNER_FROM = { label: 'its owner label', name: 'from its name', audit: 'created it, says the audit log' };

@@ -12,7 +12,7 @@ Click a VM for its machine type, address (with a copy-able `ssh` line), disks, l
 ## Owner
 
 The Owner column says whose each VM is, the first of:
-- a Google Cloud VM's `owner` label. One that ends with four hex digits (`maxime-b183`, a session's) shows the person, `maxime`; its tooltip and the VM's details have the whole label;
+- a Google Cloud VM's `owner` label. One that ends with four hex digits (`dave-0a1b`, a session's) shows the person, `dave`; its tooltip and the VM's details have the whole label;
 - the owner your own program gives;
 - for a Google Cloud VM without the label (one made by hand), the account that created it: the `compute.instances.insert` entry of the project's Admin Activity audit log, which Google keeps 400 days. The column shows the part before the `@`.
 

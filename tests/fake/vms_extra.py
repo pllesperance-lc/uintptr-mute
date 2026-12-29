@@ -28,13 +28,13 @@ for line in sys.stdin:
         sys.exit(3)
     print("not JSON: left out", flush=True)
     print(json.dumps({
-        "macs": [{"label": "bender", "asked": now}, {"label": "max", "note": "utm:max: no answer within 30s: is the Mac asleep?"}],
+        "macs": [{"label": "mini", "asked": now}, {"label": "air", "note": "utm:air: no answer within 30s: is the Mac asleep?"}],
         "vms": [
-            {"name": "hlk-win11-arm64", "mac": "bender", "started": now - 23 * 60, "platform": "Windows", "os": "Windows", "arch": "arm64",
+            {"name": "win11-arm64", "mac": "mini", "started": now - 23 * 60, "platform": "Windows", "os": "Windows", "arch": "arm64",
              "cpus": 2, "memory_gib": 8, "cpu": wave(.3, .25, 1, 23), "mem": wave(.4, .05, 2, 23), "pressure": "warn"},
-            {"name": "mac26-arm64-rc1-dave-0a1b", "mac": "bender", "owner": "dave-0a1b", "started": now - 3 * 3600, "platform": "macOS",
+            {"name": "mac26-arm64-rc1-dave-0a1b", "mac": "mini", "owner": "dave-0a1b", "started": now - 3 * 3600, "platform": "macOS",
              "os": "macOS 26", "arch": "arm64", "cpus": 4, "memory_gib": 8, "cpu": wave(.2, .1, 0), "mem": wave(.5, .05, 1)},
-            {"name": "ventura-stopped", "mac": "bender", "status": "TERMINATED", "platform": "macOS", "os": "macOS 13"},
+            {"name": "ventura-stopped", "mac": "mini", "status": "TERMINATED", "platform": "macOS", "os": "macOS 13"},
         ],
         "about": {vm["id"]: {"live": True, "cpu": wave(.05, .03, 0), "mem": wave(.33, .02, 1), "sensor_cpu": wave(.02, .015, 2, 30),
                              "sensor_rss": 96 * 2**20, "notes": f"upgrade since {time.strftime('%H:%M', time.localtime(now - 300))}, 2 kernel warnings",

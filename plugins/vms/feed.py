@@ -36,7 +36,7 @@ FOOTNOTES = [
     "Graphs: the last hour, a point a minute. Google Cloud Monitoring is a few minutes late; it has every VM's CPU, "
     "and the memory of Linux VMs on E2 machines or with the Ops Agent.",
 ]
-# The four hex digits a session's owner label can end with (maxime-b183): the person is before them.
+# The four hex digits a session's owner label can end with (dave-0a1b): the person is before them.
 SESSION_TAG = re.compile(r"^(.+)-[0-9a-f]{4}$")
 CREATOR_RETRY = 600  # seconds before the audit log is asked again after a failure
 
@@ -179,7 +179,7 @@ class Creators:
 
 
 def owned(name: str, how: str) -> Json:
-    """maxime-b183 is maxime's."""
+    """dave-0a1b is dave's."""
     m = SESSION_TAG.match(name)
     return {"user": m[1] if m else name, "full": name, "from": how}
 

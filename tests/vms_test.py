@@ -122,7 +122,7 @@ try:
     code, d, err = once("--extra", EXTRA)
     check("one poll", code == 0 and not d["notes"], (code, err, d and d["notes"]))
     check("the project is gcloud's own when none is given", d["project"] == "fake-project")
-    check("Google's VMs, and the extra program's", names(d) == ["deb12-x64-alice", "hlk-win11-arm64", "mac26-arm64-rc1-dave-0a1b", "u24-arm-spot", "w2025-x64-bob"], names(d))
+    check("Google's VMs, and the extra program's", names(d) == ["deb12-x64-alice", "mac26-arm64-rc1-dave-0a1b", "u24-arm-spot", "w2025-x64-bob", "win11-arm64"], names(d))
     by = {vm["name"]: vm for vm in d["vms"]}
     alice, bob, spot, dave = by["deb12-x64-alice"], by["w2025-x64-bob"], by["u24-arm-spot"], by["mac26-arm64-rc1-dave-0a1b"]
     check("what it runs", [(v["platform"], v["os"], v["arch"]) for v in (alice, bob, spot)] ==
@@ -145,8 +145,8 @@ try:
     check("graphs: the Ops Agent's memory is a fraction", 0.5 < spot["mem"][-1][1] < 0.9, spot["mem"][-1:])
     check("graphs: the extra program's, of now", alice["live"] and now - alice["cpu"][-1][0] < 90 and alice["sensor_rss"] == 96 * 2**20 and "kernel" in alice["notes"])
     check("the extra program does not rename Google's VMs", alice["id"] == "101" and "not its to say" not in names(d))
-    check("a Mac's VM", dave["where"] == "utm:bender" and dave["utm"] and dave["live"] and dave["id"] == "utm:bender:mac26-arm64-rc1-dave-0a1b" and dave["hourly"] is None, dave)
-    check("the Macs, and what one says", [(m["label"], bool(m["note"])) for m in d["macs"]] == [("bender", False), ("max", True)], d["macs"])
+    check("a Mac's VM", dave["where"] == "utm:mini" and dave["utm"] and dave["live"] and dave["id"] == "utm:mini:mac26-arm64-rc1-dave-0a1b" and dave["hourly"] is None, dave)
+    check("the Macs, and what one says", [(m["label"], bool(m["note"])) for m in d["macs"]] == [("mini", False), ("air", True)], d["macs"])
 
     # ---- other options, together
     results = {}

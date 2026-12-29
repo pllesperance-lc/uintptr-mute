@@ -171,7 +171,7 @@ function shortPath(path, host = '') {
   return p === home || p.startsWith(`${home}/`) ? `~${p.slice(home.length)}` : p;
 }
 // A folder as the page shows it (asked for on 2026-12-16): one in the home folder without its
-// "~/" (lc_sensor, .Misc/mute), the home folder itself as ~, any other its full path.
+// "~/" (ledger, src/mute), the home folder itself as ~, any other its full path.
 const showPath = (path, host = '') => { const s = shortPath(path, host); return s.startsWith('~/') ? s.slice(2) : s; };
 const short = (text, n) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : `${t.slice(0, n - 1)}…`; };
 
@@ -223,7 +223,7 @@ function toast(msg, err = false) {
   toast.timer = setTimeout(() => { el.className = ''; }, Math.min(12000, Math.max(err ? 5000 : 2200, msg.length * 50)));  // a long one stays to be read
 }
 
-// Behind a sign-in proxy (mute.uintptr.ca), a page left open outlives its sign-in: the live
+// Behind a sign-in proxy (public_url), a page left open outlives its sign-in: the live
 // socket stays up, so the page looks fine, but every request is sent to the sign-in page.
 // Say that, instead of "Failed to fetch" or nothing.
 const SIGNED_OUT = 'The sign-in in front of mute has expired: reload the page, then try again';

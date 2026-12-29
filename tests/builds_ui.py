@@ -67,10 +67,10 @@ def iso(t):
 
 def runs(branch, **run):
     """The branch's newest hand-started run, as `gh run list --json` gives it."""
-    full = {"databaseId": 49807086661, "number": 3472, "attempt": 1, "workflowName": "build_sensor",
-            "displayTitle": "build_sensor", "status": "completed", "conclusion": "success",
+    full = {"databaseId": 40000000001, "number": 3472, "attempt": 1, "workflowName": "build_app",
+            "displayTitle": "build_app", "status": "completed", "conclusion": "success",
             "createdAt": iso(t0 - 3600), "startedAt": iso(t0 - 3600), "updatedAt": iso(t0 - 3600 + 1917),
-            "headSha": "", "url": "https://github.com/mute-test/builds/actions/runs/49807086661", **run}
+            "headSha": "", "url": "https://github.com/mute-test/builds/actions/runs/40000000001", **run}
     with open(os.path.join(RUNS, f"{branch}.json"), "w") as f:
         json.dump([full], f)
 
@@ -99,7 +99,7 @@ try:
     b = view["pass"].get("build") or {}
     check("a passed build: its workflow, number, verdict and link",
           (b.get("workflow"), b.get("number"), b.get("verdict"), b.get("url")) ==
-          ("build_sensor", 3472, "pass", "https://github.com/mute-test/builds/actions/runs/49807086661"), b)
+          ("build_app", 3472, "pass", "https://github.com/mute-test/builds/actions/runs/40000000001"), b)
     check("a passed build: built from the folder's HEAD", b.get("sha") == folders["pass"][1] and b.get("old") is False, b)
     check("a passed build: its start and end as epoch seconds",
           abs(b.get("started", 0) - (t0 - 3600)) < 2 and abs(b.get("updated", 0) - b.get("started", 0) - 1917) < 2, b)
@@ -119,7 +119,7 @@ try:
     runs("build-fail", number=3469, conclusion="success", headSha="0123456789abcdef0123456789abcdef01234567")
     after = call("POST", f"/api/projects/{pid['fail']}/refresh").get("build") or {}
     check("the next run replaces it", (after.get("number"), after.get("verdict")) == (3469, "pass"), after)
-    notes = [n for n in call("GET", "/api/state")["notes"] if "build_sensor" in json.dumps(n)]
+    notes = [n for n in call("GET", "/api/state")["notes"] if "build_app" in json.dumps(n)]
     log = [e for e in call("GET", f"/api/projects/{pid['fail']}/log") if "build" in e.get("text", "").lower()]
     check("no note and no log line about builds", not notes and not log, (notes, log))
     runs("build-fail", number=3468, attempt=2, conclusion="failure", headSha="0123456789abcdef0123456789abcdef01234567",
@@ -141,18 +141,18 @@ try:
 
         r, text = row("pass")
         check("passed: Latest build, the run, Passed, its end and length",
-              all(x in text for x in ("Latest build", "build_sensor #3472", "Passed", "finished", "took 31m",
+              all(x in text for x in ("Latest build", "build_app #3472", "Passed", "finished", "took 31m",
                                       folders["pass"][1][:7])), text)
         check("passed: no warning about the commit, no Log", r.locator(".c-wait").count() == 0 and "Log" not in text, text)
         check("passed: the run's link opens GitHub",
-              r.locator("a.wpr").get_attribute("href") == "https://github.com/mute-test/builds/actions/runs/49807086661")
+              r.locator("a.wpr").get_attribute("href") == "https://github.com/mute-test/builds/actions/runs/40000000001")
         check("passed: shown under the note that there is no PR",
               page.locator("#view .card.watch .wrow > .note", has_text="No pull request found for branch build-pass").count() == 1)
         page.locator("#view .card.watch").screenshot(path=f"{OUT}/build-pass.png")
 
         r, text = row("fail")
         check("failed: Failed, attempt 2, and the folder's other commit",
-              all(x in text for x in ("build_sensor #3468 (attempt 2)", "Failed", "0123456 · the folder is at " + folders["fail"][1][:7])), text)
+              all(x in text for x in ("build_app #3468 (attempt 2)", "Failed", "0123456 · the folder is at " + folders["fail"][1][:7])), text)
         check("failed: the commit warning is coloured", r.locator(".c-wait").count() == 1)
         page.screenshot(path=f"{OUT}/desk-build-fail.png")
         page.locator("#view .card.watch").screenshot(path=f"{OUT}/build-fail.png")
